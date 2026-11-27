@@ -1,0 +1,1371 @@
+import { spawn } from "node:child_process";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, promises as fs, realpathSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
+import type {
+  BackendEvent,
+  BackendHealth,
+  BackendRunSnapshot,
+  CreateExperimentBackendInput,
+  CreateExperimentBackendResult,
+  LogReadResult,
+  RunBackend,
+  SubmitRunBackendInput,
+} from "./backend";
+import type {
+  ComputeHost,
+  FlagChoice,
+  FlagSummary,
+  MetricPoint,
+  RunContact,
+  RunPhase,
+} from "../shared/types";
+import type { ExperimentsSettings } from "../shared/settings";
+
+const DEFAULT_SETTINGS: ExperimentsSettings = {
+  orxBinaryPath: "",
+  orxDataDir: "",
+  defaultBackend: "local",
+  defaultSlurmHost: "",
+  autoWakeup: true,
+  injectAgentTools: true,
+};
+
+// ---------------------------------------------------------------------------
+// Discovery protocol (matches src/commands/remote_host.rs)
+// ---------------------------------------------------------------------------
+
+export interface ServerDescriptor {
+  instance: string;
+  pid: number;
+  starttime: number;
+  port: number;
+  version: string;
+  proto: number;
+  token: string;
+}
+
+export interface ServerEndpoint {
+  baseUrl: string;
+  token: string;
+  instance?: string;
+  port: number | null;
+  version?: string;
+}
+
+export function computeHelloProof(token: string, instance: string, nonce: string): string {
+  return createHmac("sha256", token)
+    .update(`${instance}\0${nonce}`)
+    .digest("base64");
+}
+
+export function verifyHelloResponse(
+  descriptor: Pick<ServerDescriptor, "token" | "instance">,
+  nonce: string,
+  helloPayload: unknown,
+): boolean {
+  if (!helloPayload || typeof helloPayload !== "object") return false;
+  const hello = helloPayload as Record<string, unknown>;
+  if (hello.proto !== 2) return false;
+  if (typeof hello.instance !== "string" || hello.instance !== descriptor.instance) {
+    return false;
+  }
+  if (typeof hello.proof !== "string") return false;
+  const expected = Buffer.from(computeHelloProof(descriptor.token, descriptor.instance, nonce));
+  const provided = Buffer.from(hello.proof);
+  if (expected.length !== provided.length) return false;
+  return timingSafeEqual(expected, provided);
+}
+
+// ---------------------------------------------------------------------------
+// SSE parsing
+// ---------------------------------------------------------------------------
+
+export interface SseFrame {
+  event: string;
+  data: string;
+  id?: string;
+  retry?: number;
+}
+
+export interface SseParseResult {
+  frames: SseFrame[];
+  rest: string;
+}
+
+/**
+ * Parse complete SSE frames from `buffer` and return any unfinished tail in `rest`.
+ * Handles CRLF/LF, multi-line `data:` fields and comment/keep-alive frames.
+ */
+export function parseSseChunk(buffer: string): SseParseResult {
+  const frames: SseFrame[] = [];
+  let rest = buffer;
+  const separator = /\r?\n\r?\n/;
+  for (;;) {
+    const match = separator.exec(rest);
+    if (!match) break;
+    const block = rest.slice(0, match.index);
+    rest = rest.slice(match.index + match[0].length);
+    const frame = parseSseBlock(block);
+    if (frame) frames.push(frame);
+  }
+  return { frames, rest };
+}
+
+function parseSseBlock(block: string): SseFrame | null {
+  if (!block) return null;
+  let event = "message";
+  let id: string | undefined;
+  let retry: number | undefined;
+  const data: string[] = [];
+  let sawField = false;
+
+  for (const rawLine of block.split(/\r?\n/)) {
+    const line = rawLine;
+    if (!line || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    switch (field) {
+      case "event":
+        event = value;
+        sawField = true;
+        break;
+      case "data":
+        data.push(value);
+        sawField = true;
+        break;
+      case "id":
+        id = value;
+        sawField = true;
+        break;
+      case "retry": {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed)) retry = parsed;
+        sawField = true;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  if (!sawField) return null;
+  return {
+    event: event || "message",
+    data: data.join("\n"),
+    ...(id === undefined ? {} : { id }),
+    ...(retry === undefined ? {} : { retry }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot mapping
+// ---------------------------------------------------------------------------
+
+const PHASES: ReadonlySet<string> = new Set([
+  "submitting",
+  "starting",
+  "running",
+  "done",
+  "failed",
+  "cancelled",
+  "lost",
+]);
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseJsonValue(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function mapContact(raw: Record<string, unknown>, phase: RunPhase): RunContact {
+  const contactValue = raw.contact;
+  const contact = typeof contactValue === "string" ? { type: contactValue } : asRecord(contactValue);
+  const type = asString(contact?.type);
+
+  switch (type) {
+    case "unreachable":
+      return {
+        type: "unreachable",
+        since: asNumber(contact?.since) ?? 0,
+        cause: asString(contact?.cause) ?? "unreachable",
+      };
+    case "needs_auth":
+      return {
+        type: "needs_auth",
+        since: asNumber(contact?.since) ?? 0,
+        cause: asString(contact?.cause) ?? "needs_auth",
+      };
+    case "unreconciled":
+      return {
+        type: "unreconciled",
+        since: asNumber(contact?.since) ?? 0,
+        detail: asString(contact?.detail) ?? "unreconciled",
+      };
+    case "stopping":
+      return {
+        type: "stopping",
+        since: asNumber(contact?.since) ?? 0,
+        count: asNumber(contact?.count) ?? 1,
+      };
+    case "live":
+      return { type: "live" };
+    default:
+      break;
+  }
+
+  if (raw.cancelling === true && !isTerminalPhase(phase)) {
+    return {
+      type: "stopping",
+      since: asNumber(raw.updatedAt) ?? 0,
+      count: 1,
+    };
+  }
+  return { type: "live" };
+}
+
+function isTerminalPhase(phase: RunPhase): boolean {
+  return phase === "done" || phase === "failed" || phase === "cancelled" || phase === "lost";
+}
+
+function backendLabel(kind: string, host: string | null): string {
+  const labels: Record<string, string> = {
+    local: "Local",
+    ssh: "SSH",
+    ssh_job: "SSH job",
+    slurm: "Slurm",
+    slurm_job: "Slurm",
+    k8s: "Kubernetes",
+    k8s_job: "Kubernetes",
+    hf: "Hugging Face",
+    hf_job: "Hugging Face",
+    modal: "Modal",
+    modal_job: "Modal",
+    openresearch: "OpenResearch",
+    openresearch_job: "OpenResearch",
+    ray: "Ray",
+    ray_job: "Ray",
+    vercel: "Vercel",
+    vercel_job: "Vercel",
+    tinker: "Tinker",
+  };
+  const base = labels[kind] ?? kind;
+  return host && kind !== "local" ? `${base} (${host})` : base;
+}
+
+function mapMetricPoints(value: unknown): MetricPoint[] {
+  if (Array.isArray(value)) {
+    const points: MetricPoint[] = [];
+    for (const item of value) {
+      const record = asRecord(item);
+      const key =
+        asString(record?.key) ?? asString(record?.name) ?? asString(record?.metric);
+      const point = asNumber(record?.value ?? record?.y ?? record?.last);
+      if (!key || point === null) continue;
+      points.push({
+        key,
+        value: point,
+        step: asNumber(record?.step ?? record?.x),
+        unit: asString(record?.unit),
+      });
+    }
+    return points;
+  }
+  const record = asRecord(value);
+  if (!record) return [];
+  const points: MetricPoint[] = [];
+  for (const [key, rawValue] of Object.entries(record)) {
+    const point = asNumber(rawValue);
+    if (point === null) continue;
+    points.push({ key, value: point, step: null, unit: null });
+  }
+  return points;
+}
+
+function mapFlags(value: unknown): FlagSummary[] {
+  if (!Array.isArray(value)) return [];
+  const flags: FlagSummary[] = [];
+  for (const item of value) {
+    const flag = asRecord(item);
+    if (!flag) continue;
+    const id = asString(flag.id);
+    if (!id) continue;
+    const text =
+      asString(flag.text) ?? asString(flag.template) ?? asString(flag.detail) ?? "";
+    const firstLine = text.split(/\r?\n/)[0]?.replace(/\*\*/g, "").trim();
+    const state = asString(flag.state) ?? "";
+    const choiceValue = flag.choice;
+    const choiceRecord = asRecord(choiceValue);
+    const rawChoice = asString(choiceValue) ?? asString(choiceRecord?.c);
+    const choice: FlagChoice | null =
+      rawChoice === "keep" || rawChoice === "stop" || rawChoice === "ask"
+        ? rawChoice
+        : null;
+    const reason = asString(choiceRecord?.reason) ?? asString(flag.reason);
+    const settled =
+      flag.settled === true || state === "kept" || state === "stopped" || choice !== null;
+
+    flags.push({
+      id,
+      severity: asString(flag.severity) ?? asString(flag.level) ?? "info",
+      title:
+        asString(flag.title) ??
+        asString(flag.name) ??
+        (firstLine && firstLine.length > 0 ? firstLine.slice(0, 120) : id),
+      summary: asString(flag.summary) ?? text,
+      settled,
+      ...(choice === null ? { choice: null } : { choice }),
+      ...(reason === null ? {} : { reason }),
+      ...(asNumber(flag.at ?? flag.createdAt) === null
+        ? {}
+        : { createdAt: asNumber(flag.at ?? flag.createdAt) ?? undefined }),
+    });
+  }
+  return flags;
+}
+
+export function mapOrxRunToSnapshot(raw: Record<string, unknown>): BackendRunSnapshot {
+  const status = asString(raw.status) ?? asString(raw.phase) ?? "running";
+  const phase: RunPhase = PHASES.has(status) ? (status as RunPhase) : "running";
+
+  const backend = asRecord(parseJsonValue(raw.backendJson ?? raw.backend));
+  const explicitKind = asString(raw.backendKind);
+  const kind = explicitKind ?? asString(backend?.kind) ?? "local";
+  const host =
+    asString(raw.host) ??
+    asString(backend?.namespace) ??
+    asString(backend?.sshHost) ??
+    asString(backend?.host) ??
+    null;
+  const label =
+    asString(raw.backendLabel) ??
+    asString(backend?.label) ??
+    backendLabel(kind, host);
+
+  const monitor = asRecord(raw.monitor);
+  const rawFlags = raw.flags ?? monitor?.flags;
+  const rawMetrics = raw.metrics ?? monitor?.latest ?? raw.latest;
+  const cancelling =
+    raw.cancelling === true ||
+    (raw.cancelRequested === true && !isTerminalPhase(phase));
+
+  const createdAt =
+    asNumber(raw.createdAt) ?? asNumber(raw.created_at) ?? Date.now();
+  const updatedAt =
+    asNumber(raw.updatedAt) ?? asNumber(raw.updated_at) ?? createdAt;
+
+  return {
+    orxRunId: asString(raw.id) ?? asString(raw.orxRunId) ?? "",
+    orxExperimentId:
+      asString(raw.experimentId) ??
+      asString(raw.experiment_id) ??
+      asString(raw.orxExperimentId) ??
+      "",
+    orxProjectId:
+      asString(raw.projectId) ??
+      asString(raw.project_id) ??
+      asString(raw.orxProjectId) ??
+      "",
+    phase,
+    contact: mapContact(raw, phase),
+    backendKind: kind,
+    backendLabel: label,
+    host,
+    command: asString(raw.command) ?? asString(backend?.command) ?? "",
+    commitSha: asString(raw.commitSha) ?? asString(raw.commit_sha),
+    exitCode: asNumber(raw.exitCode ?? raw.exit_code),
+    cancelling,
+    cancelReason: asString(raw.cancelReason) ?? asString(raw.cancel_reason),
+    waitingReason:
+      asString(raw.waitingReason) ??
+      asString(raw.waiting_reason) ??
+      asString(monitor?.waitingReason),
+    cancelError: asString(raw.cancelError),
+    lostReason:
+      asString(raw.lostReason) ??
+      asString(raw.lost_reason) ??
+      asString(monitor?.lostReason) ??
+      (phase === "lost" ? asString(monitor?.statusText) : null),
+    resultMarkdown:
+      asString(raw.resultMarkdown) ?? asString(raw.result_markdown) ?? null,
+    metrics: mapMetricPoints(rawMetrics),
+    flags: mapFlags(rawFlags),
+    createdAt,
+    startedAt: asNumber(raw.startedAt) ?? asNumber(raw.started_at),
+    updatedAt,
+    endedAt: asNumber(raw.endedAt) ?? asNumber(raw.ended_at),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem discovery
+// ---------------------------------------------------------------------------
+
+function executable(pathname: string): boolean {
+  try {
+    return statSync(pathname).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function realpathOrSelf(value: string): string {
+  try {
+    return realpathSync.native(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+function canonicalPath(value: string): string {
+  return realpathOrSelf(path.resolve(value));
+}
+
+/** Mirrors Rust's `normalize_lock_key`: canonicalize what exists, then append missing tail. */
+function normalizeLockKey(value: string): string {
+  const absolute = path.resolve(value);
+  const missing: string[] = [];
+  let cursor = absolute;
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    missing.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  let normalized: string;
+  try {
+    normalized = realpathSync.native(cursor);
+  } catch {
+    normalized = path.resolve(cursor);
+  }
+  return path.join(normalized, ...missing);
+}
+
+export function resolveServerDescriptorPath(dataDir: string): string {
+  const uid =
+    typeof process.geteuid === "function"
+      ? process.geteuid()
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : 0;
+  const root =
+    process.platform === "win32"
+      ? path.join(dataDir, "runtime")
+      : `/tmp/orx-${uid}`;
+  const hash = createHash("sha256")
+    .update(Buffer.from(normalizeLockKey(dataDir), "utf8"))
+    .digest("hex")
+    .slice(0, 32);
+  return path.join(root, `${hash}.server.json`);
+}
+
+export function configDirectory(): string {
+  const base =
+    process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME.trim()
+      ? process.env.XDG_CONFIG_HOME
+      : path.join(os.homedir(), ".config");
+  return path.join(base, "openresearch");
+}
+
+export function defaultOrxDataDir(): string {
+  if (process.env.ORX_DATA_DIR && process.env.ORX_DATA_DIR.trim()) {
+    return path.resolve(process.env.ORX_DATA_DIR);
+  }
+  const base =
+    process.env.XDG_DATA_HOME && process.env.XDG_DATA_HOME.trim()
+      ? process.env.XDG_DATA_HOME
+      : path.join(os.homedir(), ".local", "share");
+  return path.join(base, "openresearch");
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export class OrxHttpError extends Error {
+  readonly status: number;
+  readonly body: string;
+
+  constructor(status: number, body: string) {
+    super(`orx API returned HTTP ${status}: ${body.slice(0, 500)}`);
+    this.name = "OrxHttpError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+interface LogPageData {
+  kind: "data";
+  len?: number | null;
+  ident: string;
+  start: number;
+  data: string;
+  eof: boolean;
+}
+
+interface LogPageReset {
+  kind: "reset";
+  info?: { ident: string; len: number } | null;
+}
+
+type LogPage = LogPageData | LogPageReset;
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function mapComputeHost(raw: Record<string, unknown>): ComputeHost {
+  const status = asString(raw.status) ?? "idle";
+  const authClass = asString(raw.class) ?? asString(raw.authClass);
+  return {
+    alias: asString(raw.alias) ?? "",
+    root: asString(raw.root) ?? "",
+    status: (
+      ["idle", "connecting", "live", "backoff", "needs_auth"].includes(status)
+        ? status
+        : "idle"
+    ) as ComputeHost["status"],
+    authClass:
+      authClass === "key" || authClass === "interactive" ? authClass : null,
+    sinceMs: asNumber(raw.sinceMs),
+    nextRetryMs: asNumber(raw.nextRetryMs),
+    cause: asString(raw.cause),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+
+export interface OrxBackendOptions {
+  baseUrl?: string;
+  token?: string;
+  fetchImpl?: typeof fetch;
+  orxBinaryPath?: string;
+  dataDir?: string;
+  discoveryTimeoutMs?: number;
+  discoveryPollMs?: number;
+}
+
+const MAX_LOG_PAGE = 1024 * 1024;
+
+export class OrxBackend implements RunBackend {
+  private readonly settings: ExperimentsSettings;
+  private readonly options: OrxBackendOptions;
+  private readonly fetchImpl: typeof fetch;
+  private endpoint: ServerEndpoint | null;
+  private binaryPath: string | null | undefined;
+  private dataDir: string | undefined;
+  private version: string | null | undefined;
+  private disposed = false;
+  private readonly subscriptionControllers = new Set<AbortController>();
+
+  constructor(
+    settings: Partial<ExperimentsSettings> = {},
+    options: OrxBackendOptions = {},
+  ) {
+    this.settings = { ...DEFAULT_SETTINGS, ...settings };
+    this.options = options;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.endpoint =
+      options.baseUrl && options.token
+        ? {
+            baseUrl: options.baseUrl.replace(/\/$/, ""),
+            token: options.token,
+            port: null,
+          }
+        : null;
+  }
+
+  async findOrxBinary(): Promise<string | null> {
+    if (this.binaryPath !== undefined) return this.binaryPath;
+    const candidates: Array<string | undefined> = [
+      this.settings.orxBinaryPath || undefined,
+      this.options.orxBinaryPath,
+      process.env.ORX_BIN || undefined,
+    ];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const resolved = realpathOrSelf(candidate);
+      if (executable(resolved)) {
+        this.binaryPath = resolved;
+        return resolved;
+      }
+    }
+
+    try {
+      const which = await execCommand(process.platform === "win32" ? "where" : "which", ["orx"], {
+        timeout: 5_000,
+      });
+      const found = which.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean);
+      if (found && executable(found)) {
+        this.binaryPath = realpathOrSelf(found);
+        return this.binaryPath;
+      }
+    } catch {
+      // Fall through to the well-known install locations.
+    }
+
+    const home = os.homedir();
+    for (const candidate of [
+      path.join(home, ".cargo", "bin", "orx"),
+      path.join(home, ".local", "bin", "orx"),
+      "/opt/homebrew/bin/orx",
+      "/usr/local/bin/orx",
+    ]) {
+      if (executable(candidate)) {
+        this.binaryPath = candidate;
+        return candidate;
+      }
+    }
+
+    this.binaryPath = null;
+    return null;
+  }
+
+  async findDataDir(): Promise<string> {
+    if (this.dataDir) return this.dataDir;
+    if (this.settings.orxDataDir.trim()) {
+      this.dataDir = path.resolve(this.settings.orxDataDir.trim());
+      return this.dataDir;
+    }
+    if (this.options.dataDir) {
+      this.dataDir = path.resolve(this.options.dataDir);
+      return this.dataDir;
+    }
+    if (process.env.ORX_DATA_DIR && process.env.ORX_DATA_DIR.trim()) {
+      this.dataDir = path.resolve(process.env.ORX_DATA_DIR.trim());
+      return this.dataDir;
+    }
+    try {
+      const raw = await fs.readFile(path.join(configDirectory(), "settings.json"), "utf8");
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const configured = parsed.dataDir;
+      if (typeof configured === "string" && configured.trim()) {
+        this.dataDir = path.resolve(configured.trim());
+        return this.dataDir;
+      }
+    } catch {
+      // No settings file (or an unreadable one): use the platform default.
+    }
+    this.dataDir = defaultOrxDataDir();
+    return this.dataDir;
+  }
+
+  private async orxVersion(binary: string): Promise<string | null> {
+    if (this.version !== undefined) return this.version;
+    try {
+      const result = await execCommand(binary, ["--version"], { timeout: 5_000 });
+      const match = result.stdout.trim().match(/\d+\.\d+\.\d+(?:[-+][^\s]+)?/);
+      this.version = match ? match[0] : result.stdout.trim() || null;
+    } catch {
+      this.version = null;
+    }
+    return this.version;
+  }
+
+  private async readDescriptor(): Promise<ServerDescriptor | null> {
+    const dataDir = await this.findDataDir();
+    const descriptorPath = resolveServerDescriptorPath(dataDir);
+    try {
+      const raw = await fs.readFile(descriptorPath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<ServerDescriptor>;
+      if (
+        parsed.proto !== 2 ||
+        typeof parsed.token !== "string" ||
+        !parsed.token ||
+        typeof parsed.port !== "number" ||
+        typeof parsed.instance !== "string"
+      ) {
+        return null;
+      }
+      return {
+        instance: parsed.instance,
+        pid: typeof parsed.pid === "number" ? parsed.pid : 0,
+        starttime: typeof parsed.starttime === "number" ? parsed.starttime : 0,
+        port: parsed.port,
+        version: typeof parsed.version === "string" ? parsed.version : "",
+        proto: 2,
+        token: parsed.token,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async verifyLiveDescriptor(descriptor: ServerDescriptor): Promise<boolean> {
+    if (!isProcessAlive(descriptor.pid)) return false;
+    const nonce = randomUUID();
+    const url = `http://127.0.0.1:${descriptor.port}/api/v2/hello?nonce=${encodeURIComponent(nonce)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1_500);
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: { accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!response.ok) return false;
+      const hello = (await response.json()) as unknown;
+      return verifyHelloResponse(descriptor, nonce, hello);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async discoverLive(): Promise<ServerEndpoint | null> {
+    const descriptor = await this.readDescriptor();
+    if (!descriptor) return null;
+    if (!(await this.verifyLiveDescriptor(descriptor))) return null;
+    return {
+      baseUrl: `http://127.0.0.1:${descriptor.port}`,
+      token: descriptor.token,
+      instance: descriptor.instance,
+      port: descriptor.port,
+      version: descriptor.version,
+    };
+  }
+
+  private async startDetached(): Promise<void> {
+    const binary = await this.findOrxBinary();
+    if (!binary) {
+      throw new Error(
+        "OpenResearch's `orx` binary was not found. Set the orxBinaryPath plugin setting or install orx.",
+      );
+    }
+    const dataDir = await this.findDataDir();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ORX_DATA_DIR: dataDir,
+    };
+    const child = spawn(
+      binary,
+      ["up", "--headless", "--port", "0", "--no-telemetry"],
+      {
+        detached: true,
+        stdio: "ignore",
+        env,
+        cwd: os.homedir(),
+      },
+    );
+    // Deliberately never keep a handle that could be used to kill the server or its runs.
+    child.on("error", () => undefined);
+    child.unref();
+  }
+
+  private async requireEndpoint(): Promise<ServerEndpoint> {
+    if (this.endpoint) return this.endpoint;
+    await this.ensureReady();
+    if (!this.endpoint) throw new Error("OpenResearch's local server is not available.");
+    return this.endpoint;
+  }
+
+  private async request(
+    pathname: string,
+    init: RequestInit = {},
+    allowNotFound = false,
+  ): Promise<{ status: number; text: string }> {
+    const endpoint = await this.requireEndpoint();
+    const headers = new Headers(init.headers);
+    if (!headers.has("accept")) headers.set("accept", "application/json");
+    if (endpoint.token && !headers.has("authorization")) {
+      headers.set("authorization", `Bearer ${endpoint.token}`);
+    }
+    const response = await this.fetchImpl(`${endpoint.baseUrl}${pathname}`, {
+      ...init,
+      headers,
+    });
+    const text = await response.text();
+    if (!response.ok && !(allowNotFound && response.status === 404)) {
+      throw new OrxHttpError(response.status, text);
+    }
+    return { status: response.status, text };
+  }
+
+  private async requestJson<T>(
+    pathname: string,
+    init: RequestInit = {},
+    allowNotFound = false,
+  ): Promise<T | null> {
+    const result = await this.request(pathname, init, allowNotFound);
+    if (result.status === 404 && allowNotFound) return null;
+    if (!result.text.trim()) return null;
+    return JSON.parse(result.text) as T;
+  }
+
+  private postJson(pathname: string, body: unknown): Promise<unknown> {
+    return this.requestJson<unknown>(pathname, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }) as Promise<unknown>;
+  }
+
+  async getHealth(): Promise<BackendHealth> {
+    const binary = await this.findOrxBinary();
+    const version = binary ? await this.orxVersion(binary) : null;
+    if (this.endpoint) {
+      return {
+        orxAvailable: binary !== null,
+        orxVersion: version,
+        orxBinaryPath: binary,
+        serverRunning: true,
+        serverPort: this.endpoint.port,
+      };
+    }
+    const live = await this.discoverLive().catch(() => null);
+    if (live) this.endpoint = live;
+    return {
+      orxAvailable: binary !== null,
+      orxVersion: version,
+      orxBinaryPath: binary,
+      serverRunning: live !== null,
+      serverPort: live?.port ?? null,
+    };
+  }
+
+  async ensureReady(): Promise<BackendHealth> {
+    if (this.endpoint) return this.getHealth();
+
+    const live = await this.discoverLive();
+    if (live) {
+      this.endpoint = live;
+      return this.getHealth();
+    }
+
+    const binary = await this.findOrxBinary();
+    if (!binary) return this.getHealth();
+
+    await this.startDetached();
+    const timeout = this.options.discoveryTimeoutMs ?? 10_000;
+    const poll = this.options.discoveryPollMs ?? 200;
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const discovered = await this.discoverLive();
+      if (discovered) {
+        this.endpoint = discovered;
+        return this.getHealth();
+      }
+      await sleep(poll);
+    }
+    throw new Error(`Timed out waiting for the detached OpenResearch server (${timeout}ms).`);
+  }
+
+  async ensureProject(projectRoot: string): Promise<{ orxProjectId: string }> {
+    const wanted = canonicalPath(projectRoot);
+    const list = await this.requestJson<{ projects?: Array<Record<string, unknown>> }>(
+      "/api/projects",
+    );
+    const projects = list?.projects ?? [];
+    const existing = projects.find((project) => {
+      const raw = project.path ?? project.repoPath;
+      return typeof raw === "string" && canonicalPath(raw) === wanted;
+    });
+    if (existing && typeof existing.id === "string") {
+      return { orxProjectId: existing.id };
+    }
+
+    try {
+      const created = await this.postJson("/api/projects", {
+        name: path.basename(wanted) || "project",
+        path: wanted,
+      });
+      const record = asRecord(asRecord(created)?.project);
+      if (record && typeof record.id === "string") {
+        return { orxProjectId: record.id };
+      }
+    } catch (error) {
+      const retry = await this.requestJson<{ projects?: Array<Record<string, unknown>> }>(
+        "/api/projects",
+      );
+      const found = (retry?.projects ?? []).find((project) => {
+        const raw = project.path ?? project.repoPath;
+        return typeof raw === "string" && canonicalPath(raw) === wanted;
+      });
+      if (found && typeof found.id === "string") {
+        return { orxProjectId: found.id };
+      }
+      throw error;
+    }
+
+    throw new Error(`Could not register ${projectRoot} as an OpenResearch project.`);
+  }
+
+  async createExperiment(
+    input: CreateExperimentBackendInput,
+  ): Promise<CreateExperimentBackendResult> {
+    const { orxProjectId } = await this.ensureProject(input.projectRoot);
+    const before = await this.listExperiments(orxProjectId);
+    const beforeIds = new Set(before.map((experiment) => experiment.id));
+
+    const binary = await this.findOrxBinary();
+    if (!binary) throw new Error("OpenResearch's `orx` binary was not found.");
+    const dataDir = await this.findDataDir();
+
+    const args = ["create-experiment", orxProjectId, "--title", input.title];
+    if (input.description?.trim()) args.push("--description", input.description);
+    if (input.parentOrxExperimentId) {
+      args.push("--parent", input.parentOrxExperimentId);
+    } else if (input.baseline) {
+      args.push("--baseline");
+    }
+    if (input.runCommand.trim()) args.push("--run-command", input.runCommand);
+
+    await execCommand(binary, args, {
+      timeout: 120_000,
+      maxBuffer: 4 * 1024 * 1024,
+      cwd: input.projectRoot,
+      env: { ...process.env, ORX_DATA_DIR: dataDir },
+    });
+
+    const deadline = Date.now() + 5_000;
+    let created: Record<string, unknown> | null = null;
+    while (Date.now() < deadline) {
+      const experiments = await this.listExperiments(orxProjectId);
+      created =
+        experiments
+          .filter((experiment) => !beforeIds.has(experiment.id))
+          .sort((a, b) => (asNumber(b.createdAt) ?? 0) - (asNumber(a.createdAt) ?? 0))[0] ??
+        null;
+      if (created) break;
+      await sleep(100);
+    }
+
+    if (!created) {
+      throw new Error(
+        `orx created an experiment in project ${orxProjectId}, but it was not visible in the project list.`,
+      );
+    }
+
+    return {
+      orxProjectId,
+      orxExperimentId: String(created.id),
+      slug: asString(created.slug) ?? String(created.id),
+      branchName: asString(created.branchName),
+    };
+  }
+
+  private async listExperiments(
+    orxProjectId: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const result = await this.requestJson<{ experiments?: Array<Record<string, unknown>> }>(
+      `/api/projects/${encodeURIComponent(orxProjectId)}/experiments`,
+    );
+    return (result?.experiments ?? []).filter(
+      (experiment) => typeof experiment.id === "string",
+    );
+  }
+
+  async submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot> {
+    const body: Record<string, unknown> = {
+      exp_id: input.orxExperimentId,
+      backend: input.backend,
+      no_container: false,
+      force: input.force === true,
+      forwarded: true,
+      telemetry_suppressed: false,
+    };
+    if (input.host) body.host = input.host;
+    if (input.flavor) body.flavor = input.flavor;
+    if (input.partition) body.partition = input.partition;
+    if (input.qos) body.qos = input.qos;
+    if (input.cpus !== undefined) body.cpus = input.cpus;
+    if (input.mem) body.mem = input.mem;
+    if (input.timeout) body.timeout = input.timeout;
+    const raw = await this.postJson("/api/v2/runs", body);
+    return mapOrxRunToSnapshot(asRecord(raw) ?? {});
+  }
+
+  async getRun(orxRunId: string): Promise<BackendRunSnapshot | null> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/v2/runs/${encodeURIComponent(orxRunId)}`,
+      {},
+      true,
+    );
+    return raw ? mapOrxRunToSnapshot(raw) : null;
+  }
+
+  async listRuns(filter?: {
+    orxProjectId?: string;
+    orxExperimentId?: string;
+  }): Promise<BackendRunSnapshot[]> {
+    const params = new URLSearchParams();
+    if (filter?.orxProjectId) params.set("project", filter.orxProjectId);
+    if (filter?.orxExperimentId) params.set("experiment", filter.orxExperimentId);
+    const suffix = params.size > 0 ? `?${params.toString()}` : "";
+    const result = await this.requestJson<{ runs?: Array<Record<string, unknown>> }>(
+      `/api/v2/runs${suffix}`,
+    );
+    return (result?.runs ?? []).map(mapOrxRunToSnapshot);
+  }
+
+  async cancelRun(orxRunId: string, reason?: string): Promise<BackendRunSnapshot> {
+    const raw = await this.postJson(`/api/v2/runs/${encodeURIComponent(orxRunId)}/cancel`, {
+      reason: reason ?? "Cancelled from Paseo",
+    });
+    return mapOrxRunToSnapshot(asRecord(raw) ?? {});
+  }
+
+  private async rawLogPage(
+    orxRunId: string,
+    start: number,
+    end: number,
+    ident?: string,
+  ): Promise<LogPage> {
+    const params = new URLSearchParams({ start: String(start), end: String(end) });
+    if (ident) params.set("ident", ident);
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/v2/runs/${encodeURIComponent(orxRunId)}/log?${params.toString()}`,
+    );
+    if (!raw) throw new Error("Empty log response from orx");
+    if (raw.kind === "reset") {
+      const info = asRecord(raw.info);
+      return {
+        kind: "reset",
+        info:
+          info && typeof info.ident === "string"
+            ? { ident: info.ident, len: asNumber(info.len) ?? 0 }
+            : null,
+      };
+    }
+    return {
+      kind: "data",
+      len: asNumber(raw.len),
+      ident: asString(raw.ident) ?? "",
+      start: asNumber(raw.start) ?? start,
+      data: asString(raw.data) ?? "",
+      eof: raw.eof === true,
+    };
+  }
+
+  async readLogs(
+    orxRunId: string,
+    options: { start?: number; end?: number; tailBytes?: number; ident?: string } = {},
+  ): Promise<LogReadResult> {
+    let start = options.start;
+    let end = options.end;
+
+    if (end === undefined) {
+      const probe = await this.rawLogPage(orxRunId, 0, 1, options.ident);
+      if (probe.kind === "reset") {
+        return {
+          text: "",
+          start: options.start ?? 0,
+          end: options.start ?? 0,
+          totalBytes: probe.info?.len ?? null,
+          eof: false,
+          truncated: false,
+          ...(probe.info ? { ident: probe.info.ident } : {}),
+        };
+      }
+      const total = probe.len ?? probe.start + Buffer.from(probe.data, "base64").length;
+      if (options.tailBytes !== undefined && options.tailBytes >= 0) {
+        start = Math.max(0, total - options.tailBytes);
+      } else {
+        start = options.start ?? 0;
+      }
+      end = total;
+    }
+
+    start = Math.max(0, start ?? 0);
+    end = Math.max(start, end);
+    if (end - start > MAX_LOG_PAGE) end = start + MAX_LOG_PAGE;
+
+    const page = await this.rawLogPage(orxRunId, start, end, options.ident);
+    if (page.kind === "reset") {
+      return {
+        text: "",
+        start,
+        end,
+        totalBytes: page.info?.len ?? null,
+        eof: false,
+        truncated: false,
+        ...(page.info ? { ident: page.info.ident } : {}),
+      };
+    }
+
+    const bytes = Buffer.from(page.data, "base64");
+    const totalBytes = page.len ?? null;
+    const actualEnd = page.start + bytes.length;
+    return {
+      text: bytes.toString("utf8"),
+      start: page.start,
+      end: actualEnd,
+      totalBytes,
+      eof: page.eof,
+      truncated: page.start > 0 || (totalBytes !== null && actualEnd < totalBytes),
+      ident: page.ident,
+    };
+  }
+
+  async chooseFlag(
+    orxRunId: string,
+    flagId: string,
+    choice: FlagChoice,
+    reason?: string,
+  ): Promise<BackendRunSnapshot> {
+    const raw = asRecord(
+      await this.postJson(`/api/v2/runs/${encodeURIComponent(orxRunId)}/flag`, {
+        flagId,
+        choice,
+        ...(reason === undefined ? {} : { reason }),
+      }),
+    );
+    const run = asRecord(raw?.run);
+    if (run) return mapOrxRunToSnapshot(run);
+    const refreshed = await this.getRun(orxRunId);
+    if (!refreshed) throw new Error(`Run ${orxRunId} disappeared after choosing a flag.`);
+    return refreshed;
+  }
+
+  async listComputeHosts(): Promise<ComputeHost[]> {
+    const raw = await this.requestJson<Array<Record<string, unknown>>>("/api/compute/hosts");
+    return (raw ?? []).map(mapComputeHost);
+  }
+
+  async retryComputeHost(alias: string): Promise<ComputeHost> {
+    const raw = await this.requestJson<Record<string, unknown>>(
+      `/api/compute/hosts/${encodeURIComponent(alias)}/retry`,
+      { method: "POST" },
+    );
+    return mapComputeHost(raw ?? {});
+  }
+
+  async subscribeEvents(
+    onEvent: (event: BackendEvent) => void,
+    signal: AbortSignal,
+    filter?: { orxRunId?: string; follow?: boolean },
+  ): Promise<void> {
+    if (this.disposed) return;
+    const controller = new AbortController();
+    this.subscriptionControllers.add(controller);
+    const abortFromCaller = () => controller.abort();
+    signal.addEventListener("abort", abortFromCaller, { once: true });
+
+    let backoff = 500;
+    let disconnected = false;
+    let connectedOnce = false;
+
+    try {
+      while (!controller.signal.aborted) {
+        const params = new URLSearchParams();
+        if (filter?.orxRunId) params.set("run", filter.orxRunId);
+        if (filter?.follow) params.set("follow", "true");
+        const suffix = params.size > 0 ? `?${params.toString()}` : "";
+        try {
+          const endpoint = await this.requireEndpoint();
+          const response = await this.fetchImpl(`${endpoint.baseUrl}/api/v2/events${suffix}`, {
+            headers: {
+              accept: "text/event-stream",
+              authorization: `Bearer ${endpoint.token}`,
+            },
+            signal: controller.signal,
+          });
+          if (!response.ok || !response.body) {
+            throw new OrxHttpError(response.status, await response.text());
+          }
+          if (connectedOnce && disconnected) {
+            onEvent({ type: "reconnected" });
+          }
+          connectedOnce = true;
+          disconnected = false;
+          backoff = 500;
+          await this.consumeEventStream(response.body, onEvent, controller.signal);
+          if (controller.signal.aborted) break;
+          throw new Error("OpenResearch event stream closed.");
+        } catch (error) {
+          if (controller.signal.aborted || signal.aborted) break;
+          if (!disconnected) {
+            disconnected = true;
+            onEvent({
+              type: "disconnected",
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+          await sleep(backoff, controller.signal);
+          backoff = Math.min(backoff * 2, 30_000);
+        }
+      }
+    } finally {
+      signal.removeEventListener("abort", abortFromCaller);
+      this.subscriptionControllers.delete(controller);
+    }
+  }
+
+  private async consumeEventStream(
+    body: ReadableStream<Uint8Array>,
+    onEvent: (event: BackendEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parsed = parseSseChunk(buffer);
+        buffer = parsed.rest;
+        for (const frame of parsed.frames) {
+          this.dispatchSseFrame(frame, onEvent);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private dispatchSseFrame(frame: SseFrame, onEvent: (event: BackendEvent) => void): void {
+    let payload: Record<string, unknown> = {};
+    if (frame.data.trim()) {
+      try {
+        const parsed = JSON.parse(frame.data);
+        payload = asRecord(parsed) ?? {};
+      } catch {
+        return;
+      }
+    }
+
+    if (frame.event === "snapshot") {
+      const snapshot = payload.snapshot;
+      if (Array.isArray(snapshot)) {
+        for (const run of snapshot) {
+          const record = asRecord(run);
+          if (!record) continue;
+          const mapped = mapOrxRunToSnapshot(record);
+          onEvent({ type: "run_changed", orxRunId: mapped.orxRunId, snapshot: mapped });
+        }
+      }
+      return;
+    }
+
+    if (frame.event === "error") {
+      onEvent({
+        type: "disconnected",
+        error: asString(payload.error) ?? frame.data ?? "OpenResearch event error",
+      });
+      return;
+    }
+
+    if (frame.event === "disconnected" || frame.event === "reconnected") {
+      onEvent({
+        type: frame.event,
+        ...(asString(payload.error) ? { error: asString(payload.error) as string } : {}),
+      });
+      return;
+    }
+
+    if (payload.run) {
+      const record = asRecord(payload.run);
+      if (record) {
+        const mapped = mapOrxRunToSnapshot(record);
+        onEvent({ type: "run_changed", orxRunId: mapped.orxRunId, snapshot: mapped });
+      }
+      return;
+    }
+
+    const runId = asString(payload.id) ?? asString(payload.runId) ?? asString(payload.orxRunId);
+    const eventKind = asString(payload.event) ?? frame.event;
+    const mapped = runId ? mapOrxRunToSnapshot(payload) : null;
+
+    if (
+      frame.event === "log_grew" ||
+      frame.event === "log" ||
+      eventKind === "log_grew" ||
+      eventKind === "grew" ||
+      payload.file !== undefined ||
+      payload.len !== undefined
+    ) {
+      onEvent({
+        type: "log_grew",
+        ...(runId ? { orxRunId: runId } : {}),
+        ...(mapped ? { snapshot: mapped } : {}),
+      });
+      return;
+    }
+
+    if (
+      frame.event === "flag_changed" ||
+      frame.event === "flag" ||
+      eventKind === "flag_changed" ||
+      eventKind === "flag"
+    ) {
+      onEvent({
+        type: "flag_changed",
+        ...(runId ? { orxRunId: runId } : {}),
+        ...(mapped ? { snapshot: mapped } : {}),
+      });
+      return;
+    }
+
+    if (payload.resync === true) {
+      onEvent({ type: "reconnected" });
+      return;
+    }
+
+    if (mapped) {
+      onEvent({ type: "run_changed", orxRunId: mapped.orxRunId, snapshot: mapped });
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    for (const controller of this.subscriptionControllers) controller.abort();
+    this.subscriptionControllers.clear();
+    // Never kill `orx up` or its detached runs: they outlive the plugin process.
+    this.endpoint = null;
+  }
+}
+
