@@ -12,7 +12,7 @@ import { OrxBackend, computeHelloProof, mapOrxRunToSnapshot, parseSseChunk, reso
 // @ts-ignore Node's native TypeScript runner requires the explicit .ts extension.
 import type { ServerDescriptor } from "../orx-backend.ts";
 // @ts-ignore Node's native TypeScript runner requires the explicit .ts extension.
-import { captureImmutableSnapshot, resolveGitProjectRoot, safeSnapshotSlug } from "../snapshot.ts";
+import { captureImmutableSnapshot, resolveGitProjectRoot, safeSnapshotSlug, syncOrxExperimentBranch } from "../snapshot.ts";
 
 interface RecordedRequest {
   method: string;
@@ -608,4 +608,50 @@ test("safeSnapshotSlug produces a valid ref component", () => {
 test("resolveServerDescriptorPath follows OpenResearch's data-dir hash", () => {
   const descriptorPath = resolveServerDescriptorPath("/tmp/example-openresearch");
   assert.match(descriptorPath, /\/orx-\d+\/[0-9a-f]{32}\.server\.json$/);
+});
+
+test("syncOrxExperimentBranch updates unchecked-out orx/* branches and protects user/checked-out branches", async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-sync-branch-"));
+  try {
+    const repo = path.join(temporary, "repo");
+    await fs.mkdir(repo);
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    await fs.writeFile(path.join(repo, "a.txt"), "v1\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "v1"], { cwd: repo });
+    const firstSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    // Simulate orx creating a child branch from parent (at firstSha) while workspace moves ahead.
+    execFileSync("git", ["branch", "orx/child-exp", firstSha], { cwd: repo });
+    await fs.writeFile(path.join(repo, "a.txt"), "v2\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo });
+    const secondSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+
+    assert.equal(await syncOrxExperimentBranch(repo, "orx/child-exp", secondSha), true);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "refs/heads/orx/child-exp"], { cwd: repo, encoding: "utf8" }).trim(),
+      secondSha,
+    );
+
+    // Must refuse non-orx branches.
+    assert.equal(await syncOrxExperimentBranch(repo, "main", firstSha), false);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: repo, encoding: "utf8" }).trim(),
+      secondSha,
+    );
+
+    // Must refuse an orx/* branch currently checked out in a worktree.
+    const checkedOutWorktree = path.join(temporary, "wt-orx");
+    execFileSync("git", ["worktree", "add", checkedOutWorktree, "orx/child-exp"], { cwd: repo });
+    assert.equal(await syncOrxExperimentBranch(repo, "orx/child-exp", firstSha), false);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "refs/heads/orx/child-exp"], { cwd: repo, encoding: "utf8" }).trim(),
+      secondSha,
+    );
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
 });

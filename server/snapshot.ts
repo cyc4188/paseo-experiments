@@ -214,3 +214,35 @@ export async function captureImmutableSnapshot(
 export function snapshotExists(snapshotPath: string | null): boolean {
   return Boolean(snapshotPath && existsSync(snapshotPath));
 }
+
+/**
+ * Point an OpenResearch-owned `orx/<slug>` branch ref at `commitSha` so `orx` archives
+ * and executes the exact Paseo workspace snapshot rather than a stale parent branch tip.
+ *
+ * Safety invariants:
+ * - Only operates on `orx/*` branch refs (never touches user branches like `main`).
+ * - Refuses to move a branch that is currently checked out in any git worktree.
+ * - Never checks out files or mutates any working tree.
+ */
+export async function syncOrxExperimentBranch(
+  cwd: string,
+  branchName: string | null | undefined,
+  commitSha: string | null | undefined,
+): Promise<boolean> {
+  if (!branchName || !commitSha) return false;
+  if (!branchName.startsWith("orx/")) return false;
+  const fullRef = `refs/heads/${branchName}`;
+  const valid = await git(cwd, ["check-ref-format", fullRef]);
+  if (!valid) return false;
+
+  const worktrees = await git(cwd, ["worktree", "list", "--porcelain"]);
+  if (worktrees) {
+    const checkedOut = worktrees.stdout
+      .split(/\r?\n/)
+      .some((line) => line.trim() === `branch ${fullRef}`);
+    if (checkedOut) return false;
+  }
+
+  const updated = await git(cwd, ["update-ref", fullRef, commitSha]);
+  return updated !== null;
+}

@@ -22,7 +22,11 @@ import type {
 } from "./backend";
 import type { ExperimentStore, ListByScopeInput } from "./store";
 import type { OutboxDispatcher } from "./outbox";
-import { captureImmutableSnapshot, resolveGitProjectRoot } from "./snapshot.ts";
+import {
+  captureImmutableSnapshot,
+  resolveGitProjectRoot,
+  syncOrxExperimentBranch,
+} from "./snapshot.ts";
 
 export interface ExperimentsServiceLogger {
   info?: (...args: unknown[]) => void;
@@ -489,6 +493,10 @@ export class ExperimentsService {
       createdByAgentId: input.agentId ?? null,
     });
 
+    if (created.branchName && snapshot.commitSha) {
+      await syncOrxExperimentBranch(originalRoot, created.branchName, snapshot.commitSha);
+    }
+
     this.store.upsertProject(projectRoot, created.orxProjectId);
     this.broadcast({ kind: "experiment_updated", experiment });
     return experiment;
@@ -533,6 +541,10 @@ export class ExperimentsService {
         ? settings.defaultSlurmHost.trim()
         : undefined);
     const command = input.command ?? experiment.runCommand;
+
+    if (experiment.branchName && snapshot.commitSha) {
+      await syncOrxExperimentBranch(cwd, experiment.branchName, snapshot.commitSha);
+    }
 
     const submitted = await this.backend.submitRun({
       orxProjectId: experiment.orxProjectId!,
