@@ -1,29 +1,30 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+# Experiments
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+Experiments tracks experiment trees, immutable snapshots, and local or Slurm/SSH runs inside Paseo. It updates inline cards in the agent timeline and wakes agents when runs finish or raise flags.
 
-Write these parts in order, including only what helps someone decide to install:
+## How it works
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
+The plugin bridges the local `orx` engine API v2. Experiment attribution and an idempotent wakeup outbox live in a local SQLite database at `~/.paseo/plugin-data/paseo-experiments/state.db`, so runs stay decoupled from Paseo daemon or plugin reloads.
 
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
+## Requirements
 
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+- Paseo `>=0.17.3`.
+- Node with the built-in `node:sqlite` module.
+- The `orx` CLI installed on the daemon host. If it is not on `PATH`, set its binary path in Settings.
+
+## What you get
+
+The Workspace Experiments panel lists experiments in Agent, Workspace, and Project scopes. It shows the experiment lineage tree, compares metrics across runs, and streams run logs live. Each run can use the local backend, Slurm, or SSH.
+
+Elsewhere in Paseo:
+
+- Timeline cards show run phase, duration, exit code, metrics, and open flags inside the agent conversation.
+- Composer pills show active run counts for an agent and open the panel.
+- The `/exp` slash command opens the panel, reports status, cancels a run, or opens the Compute screen.
+- The `@run` attachment source finds runs by run ID, experiment title, or status.
+- The global Compute screen reports engine health, compute hosts, authentication state, and active runs on the host.
+- Injected `exp_*` agent tools let agents create experiments, launch runs, check status, read logs, and cancel runs.
+
+## Settings
+
+Settings control the `orx` binary path and data directory, the default backend and default Slurm host, whether `exp_*` agent tools are injected, and whether finished or flagged runs wake the launching agent.
