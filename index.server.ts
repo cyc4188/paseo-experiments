@@ -184,14 +184,18 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       if (request.purpose !== "interactive" || !getSettings().injectAgentTools) {
         return;
       }
+      const env =
+        request.provider === "opencode"
+          ? request.env
+          : {
+              ...request.env,
+              PASEO_EXP_AGENT_ID: request.agentId,
+              PASEO_EXP_WORKSPACE_ID: request.workspaceId ?? "",
+              PASEO_EXP_DB_PATH: store.dbPath,
+            };
       return {
         ...request,
-        env: {
-          ...request.env,
-          PASEO_EXP_AGENT_ID: request.agentId,
-          PASEO_EXP_WORKSPACE_ID: request.workspaceId ?? "",
-          PASEO_EXP_DB_PATH: store.dbPath,
-        },
+        env,
         tools: [...request.tools, ...agentTools],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
