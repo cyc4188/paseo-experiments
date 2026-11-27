@@ -98,7 +98,7 @@ export const cancelRunRpc = defineRpc({
 });
 
 export const getRunRpc = defineRpc({
-  name: "experiments.getRun",
+  name: "experiments.get_run",
   input: z.object({
     runId: z.string().min(1),
   }),
@@ -142,7 +142,7 @@ export const chooseFlagRpc = defineRpc({
 });
 
 export const agentSummaryRpc = defineRpc({
-  name: "experiments.agentSummary",
+  name: "experiments.agent_summary",
   input: z.object({
     agentId: z.string().min(1),
   }),
@@ -153,7 +153,7 @@ export const agentSummaryRpc = defineRpc({
 });
 
 export const workspaceSummaryRpc = defineRpc({
-  name: "experiments.workspaceSummary",
+  name: "experiments.workspace_summary",
   input: z.object({
     workspaceId: z.string().min(1),
     projectRoot: z.string().optional(),
@@ -164,7 +164,7 @@ export const workspaceSummaryRpc = defineRpc({
 });
 
 export const computeStatusRpc = defineRpc({
-  name: "experiments.computeStatus",
+  name: "experiments.compute_status",
   input: z.object({}),
   output: z.object({
     orxAvailable: z.boolean(),
@@ -178,7 +178,7 @@ export const computeStatusRpc = defineRpc({
 });
 
 export const retryHostRpc = defineRpc({
-  name: "experiments.retryHost",
+  name: "experiments.retry_host",
   input: z.object({
     alias: z.string().min(1),
   }),
@@ -188,7 +188,7 @@ export const retryHostRpc = defineRpc({
 });
 
 export const logStreamSubscription = defineSubscription({
-  name: "experiments.logStream",
+  name: "experiments.log_stream",
   input: z.object({
     runId: z.string().min(1),
     fromByte: z.number().int().nonnegative().optional(),
@@ -219,7 +219,7 @@ export const runsEventsSubscription = defineSubscription({
 });
 
 export const searchRunsRpc = defineRpc({
-  name: "experiments.searchAttachment",
+  name: "experiments.search_attachment",
   input: z.object({
     query: z.string(),
   }),
