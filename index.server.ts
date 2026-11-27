@@ -1,7 +1,242 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { experimentsSettings } from "./shared/settings";
+import type {
+  PluginCleanup,
+} from "@getpaseo/plugin";
+import type {
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 
-export default function contribute(server: PluginServerContext) {
-  server.registerSettings(experimentsSettings);
-  return () => {};
+import {
+  agentSummaryRpc,
+  bootstrapRpc,
+  cancelRunRpc,
+  chooseFlagRpc,
+  computeStatusRpc,
+  createExperimentRpc,
+  getRunRpc,
+  launchRunRpc,
+  listExperimentsRpc,
+  logStreamSubscription,
+  readLogsRpc,
+  retryHostRpc,
+  runsEventsSubscription,
+  searchRunsRpc,
+  workspaceSummaryRpc,
+} from "./shared/contracts";
+import {
+  DEFAULT_EXPERIMENTS_SETTINGS,
+  experimentsSettings,
+  type ExperimentsSettings,
+} from "./shared/settings";
+import { OrxBackend } from "./server/orx-backend.ts";
+import { OutboxDispatcher } from "./server/outbox.ts";
+import { ExperimentsService } from "./server/service.ts";
+import { ExperimentStore, resolveDefaultDbPath } from "./server/store.ts";
+import {
+  createExperimentTools,
+  EXPERIMENT_SYSTEM_PROMPT,
+} from "./server/tools.ts";
+
+export default function contribute(server: PluginServerContext): PluginCleanup {
+  const settingsHandle = server.registerSettings(experimentsSettings);
+
+  let settings: ExperimentsSettings = { ...DEFAULT_EXPERIMENTS_SETTINGS };
+  const applySettings = (state: Awaited<ReturnType<typeof settingsHandle.read>>): void => {
+    if (state.status === "ready") settings = state.values;
+  };
+  void settingsHandle.read().then(applySettings).catch(() => undefined);
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    applySettings(state);
+  });
+
+  const getSettings = (): ExperimentsSettings => settings;
+
+  const store = new ExperimentStore(resolveDefaultDbPath());
+  const backend = new OrxBackend(settings);
+  const outbox = new OutboxDispatcher({ store, getSettings });
+  const service = new ExperimentsService({
+    store,
+    backend,
+    outbox,
+    getSettings,
+  });
+  const agentTools = createExperimentTools(service);
+
+  // -------------------------------------------------------------------------
+  // RPC surface
+  // -------------------------------------------------------------------------
+
+  server.handle(bootstrapRpc, (input, context) =>
+    service.bootstrap(context.paseo),
+  );
+
+  server.handle(listExperimentsRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.listExperiments(input);
+  });
+
+  server.handle(createExperimentRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.createExperiment(input).then((experiment) => ({ experiment }));
+  });
+
+  server.handle(launchRunRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.launchRun(input).then((run) => ({ run }));
+  });
+
+  server.handle(cancelRunRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.cancelRun(input).then((run) => ({ run }));
+  });
+
+  server.handle(getRunRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.getRun(input.runId);
+  });
+
+  server.handle(readLogsRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.readLogs(input);
+  });
+
+  server.handle(chooseFlagRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.chooseFlag(input).then((run) => ({ run }));
+  });
+
+  server.handle(agentSummaryRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return store.getAgentSummary(input.agentId);
+  });
+
+  server.handle(workspaceSummaryRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return store.getWorkspaceSummary(input.workspaceId, input.projectRoot);
+  });
+
+  server.handle(computeStatusRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.getComputeStatus();
+  });
+
+  server.handle(retryHostRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.retryHost(input.alias).then((host) => ({ host }));
+  });
+
+  server.handle(searchRunsRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.searchAttachments(input.query);
+  });
+
+  // -------------------------------------------------------------------------
+  // Subscriptions
+  // -------------------------------------------------------------------------
+
+  server.handle(logStreamSubscription, async (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    await service.streamLogs(input.runId, input.fromByte, context.push, context.signal);
+  });
+
+  server.handle(runsEventsSubscription, async (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    const remove = service.addRunsListener(input, (event) => {
+      void context.push(event).catch(() => undefined);
+    });
+    context.signal.addEventListener("abort", remove, { once: true });
+
+    try {
+      const state = await service.listExperiments({
+        scope: input.agentId
+          ? "agent"
+          : input.workspaceId
+            ? "workspace"
+            : input.projectRoot
+              ? "project"
+              : "workspace",
+        workspaceId: input.workspaceId,
+        projectRoot: input.projectRoot,
+        agentId: input.agentId,
+        includeArchived: false,
+      });
+      if (!context.signal.aborted) {
+        await context.push({
+          kind: "snapshot",
+          activeCounts: state.activeCounts,
+        }).catch(() => undefined);
+      }
+    } catch {
+      // An unavailable scope is not a subscription failure: events still flow.
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Lifecycle hooks
+  // -------------------------------------------------------------------------
+
+  const cleanups: Array<() => void> = [];
+  cleanups.push(unsubscribeSettings);
+
+  cleanups.push(
+    server.addHook("agent.open.before", async (payload, context) => {
+      outbox.attachPaseo(context.paseo);
+      const { request } = payload;
+      if (request.purpose !== "interactive" || !getSettings().injectAgentTools) {
+        return;
+      }
+      return {
+        ...request,
+        env: {
+          ...request.env,
+          PASEO_EXP_AGENT_ID: request.agentId,
+          PASEO_EXP_WORKSPACE_ID: request.workspaceId ?? "",
+          PASEO_EXP_DB_PATH: store.dbPath,
+        },
+        tools: [...request.tools, ...agentTools],
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          EXPERIMENT_SYSTEM_PROMPT,
+        ],
+      };
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.turn.before", async (payload, context) => {
+      outbox.attachPaseo(context.paseo);
+      outbox.onTurnBefore(payload.agent.id, payload.agent.workspaceId);
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.turn.after", async (payload, context) => {
+      outbox.attachPaseo(context.paseo);
+      await outbox.onTurnAfter(payload.agent.id, payload.outcome);
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.archive.after", async (payload, context) => {
+      outbox.attachPaseo(context.paseo);
+      outbox.onAgentArchived(payload.agent.id);
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.close.after", async (payload, context) => {
+      outbox.attachPaseo(context.paseo);
+      outbox.onAgentClosed(payload.agent.id);
+    }),
+  );
+
+  return async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      try {
+        await cleanup();
+      } catch {
+        // Cleanup must always reach service.dispose().
+      }
+    }
+    await service.dispose();
+  };
 }

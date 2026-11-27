@@ -1,0 +1,650 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import type { PaseoApi } from "@getpaseo/client";
+import { PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
+import type {
+  AgentToolContext,
+  AgentToolDefinition,
+  PluginHookAgent,
+} from "@getpaseo/plugin/server";
+
+// @ts-ignore Node requires the explicit .ts extension for native type stripping.
+import type {
+  BackendEvent,
+  BackendHealth,
+  BackendRunSnapshot,
+  CreateExperimentBackendInput,
+  CreateExperimentBackendResult,
+  LogReadResult,
+  RunBackend,
+  SubmitRunBackendInput,
+} from "../backend.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import { ExperimentStore } from "../store.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import { OutboxDispatcher } from "../outbox.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import { ExperimentsService } from "../service.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import { createExperimentTools } from "../tools.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import type { ExperimentsSettings } from "../../shared/settings.ts";
+// @ts-ignore Node's native TypeScript runner requires explicit extensions.
+import { RUN_TIMELINE_KIND } from "../../shared/types.ts";
+
+function settings(overrides: Partial<ExperimentsSettings> = {}): ExperimentsSettings {
+  return {
+    orxBinaryPath: "",
+    orxDataDir: "",
+    defaultBackend: "local",
+    defaultSlurmHost: "",
+    autoWakeup: true,
+    injectAgentTools: true,
+    ...overrides,
+  };
+}
+
+function settle(rounds = 8): Promise<void> {
+  let chain = Promise.resolve();
+  for (let index = 0; index < rounds; index += 1) {
+    chain = chain.then(() => new Promise<void>((resolve) => setImmediate(resolve)));
+  }
+  return chain;
+}
+
+async function waitFor(predicate: () => boolean, label: string): Promise<void> {
+  for (let index = 0; index < 400; index += 1) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+function snapshot(overrides: Partial<BackendRunSnapshot> = {}): BackendRunSnapshot {
+  return {
+    orxRunId: "orx_run_1",
+    orxExperimentId: "orx_exp_1",
+    orxProjectId: "orx_project_1",
+    phase: "running",
+    contact: { type: "live" },
+    backendKind: "local",
+    backendLabel: "Local",
+    host: null,
+    command: "python train.py",
+    commitSha: null,
+    exitCode: null,
+    cancelling: false,
+    cancelReason: null,
+    waitingReason: null,
+    cancelError: null,
+    lostReason: null,
+    resultMarkdown: null,
+    metrics: [],
+    flags: [],
+    createdAt: 1_000,
+    startedAt: 1_100,
+    updatedAt: 1_200,
+    endedAt: null,
+    ...overrides,
+  };
+}
+
+type Subscription = {
+  onEvent: (event: BackendEvent) => void;
+  signal: AbortSignal;
+};
+
+class FakeBackend implements RunBackend {
+  readonly health: BackendHealth = {
+    orxAvailable: true,
+    orxVersion: "0.2.30",
+    orxBinaryPath: "/fake/bin/orx",
+    serverRunning: true,
+    serverPort: 4567,
+  };
+  readonly snapshots = new Map<string, BackendRunSnapshot>();
+  readonly logs = new Map<string, string>();
+  readonly subscriptions = new Set<Subscription>();
+  createCount = 0;
+  runCount = 0;
+  disposed = false;
+
+  async getHealth(): Promise<BackendHealth> {
+    return { ...this.health };
+  }
+
+  async ensureReady(): Promise<BackendHealth> {
+    return { ...this.health };
+  }
+
+  async ensureProject(): Promise<{ orxProjectId: string }> {
+    return { orxProjectId: "orx_project_1" };
+  }
+
+  async createExperiment(
+    input: CreateExperimentBackendInput,
+  ): Promise<CreateExperimentBackendResult> {
+    this.createCount += 1;
+    return {
+      orxProjectId: "orx_project_1",
+      orxExperimentId: `orx_exp_${this.createCount}`,
+      slug: `baseline-${this.createCount}`,
+      branchName: "main",
+    };
+  }
+
+  async submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot> {
+    this.runCount += 1;
+    const value = snapshot({
+      orxRunId: `orx_run_${this.runCount}`,
+      orxExperimentId: input.orxExperimentId,
+      orxProjectId: input.orxProjectId,
+      backendKind: input.backend,
+      backendLabel: input.backend === "slurm" ? "Slurm" : "Local",
+      host: input.host ?? null,
+      command: input.command ?? "python train.py",
+    });
+    this.snapshots.set(value.orxRunId, value);
+    return value;
+  }
+
+  async getRun(orxRunId: string): Promise<BackendRunSnapshot | null> {
+    return this.snapshots.get(orxRunId) ?? null;
+  }
+
+  async listRuns(): Promise<BackendRunSnapshot[]> {
+    return [...this.snapshots.values()];
+  }
+
+  async cancelRun(orxRunId: string, reason?: string): Promise<BackendRunSnapshot> {
+    const current = this.snapshots.get(orxRunId) ?? snapshot({ orxRunId });
+    const next: BackendRunSnapshot = {
+      ...current,
+      phase: "cancelled",
+      cancelling: false,
+      cancelReason: reason ?? "cancelled",
+      endedAt: current.updatedAt + 100,
+      updatedAt: current.updatedAt + 100,
+    };
+    this.snapshots.set(orxRunId, next);
+    return next;
+  }
+
+  async readLogs(
+    orxRunId: string,
+    options: { start?: number; end?: number; tailBytes?: number; ident?: string } = {},
+  ): Promise<LogReadResult> {
+    const buffer = Buffer.from(this.logs.get(orxRunId) ?? "", "utf8");
+    const total = buffer.length;
+    let start = options.start ?? 0;
+    if (options.tailBytes !== undefined) start = Math.max(0, total - options.tailBytes);
+    const end = Math.max(start, Math.min(options.end ?? total, total));
+    return {
+      text: buffer.subarray(start, end).toString("utf8"),
+      start,
+      end,
+      totalBytes: total,
+      eof: end >= total,
+      truncated: start > 0,
+      ident: "log-1",
+    };
+  }
+
+  async chooseFlag(
+    orxRunId: string,
+    flagId: string,
+    choice: "keep" | "stop" | "ask",
+    reason?: string,
+  ): Promise<BackendRunSnapshot> {
+    const current = this.snapshots.get(orxRunId) ?? snapshot({ orxRunId });
+    const next: BackendRunSnapshot = {
+      ...current,
+      flags: current.flags.map((flag) =>
+        flag.id === flagId
+          ? { ...flag, settled: true, choice, reason: reason ?? null }
+          : flag,
+      ),
+      updatedAt: current.updatedAt + 50,
+    };
+    this.snapshots.set(orxRunId, next);
+    return next;
+  }
+
+  async listComputeHosts() {
+    return [];
+  }
+
+  async retryComputeHost(alias: string) {
+    return {
+      alias,
+      root: "/remote",
+      status: "live" as const,
+      authClass: "key" as const,
+      sinceMs: Date.now(),
+      nextRetryMs: null,
+      cause: null,
+    };
+  }
+
+  async subscribeEvents(
+    onEvent: (event: BackendEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.disposed || signal.aborted) return;
+    const subscription: Subscription = { onEvent, signal };
+    this.subscriptions.add(subscription);
+    await new Promise<void>((resolve) => {
+      signal.addEventListener(
+        "abort",
+        () => {
+          this.subscriptions.delete(subscription);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  }
+
+  emit(event: BackendEvent): void {
+    for (const subscription of [...this.subscriptions]) {
+      if (!subscription.signal.aborted) subscription.onEvent(event);
+    }
+  }
+
+  updateRun(orxRunId: string, overrides: Partial<BackendRunSnapshot>): BackendRunSnapshot {
+    const current = this.snapshots.get(orxRunId) ?? snapshot({ orxRunId });
+    const next = { ...current, ...overrides };
+    this.snapshots.set(orxRunId, next);
+    this.emit({ type: "run_changed", orxRunId, snapshot: next });
+    return next;
+  }
+
+  appendLog(orxRunId: string, text: string): void {
+    this.logs.set(orxRunId, (this.logs.get(orxRunId) ?? "") + text);
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    for (const subscription of this.subscriptions) {
+      subscription.signal.dispatchEvent(new Event("abort"));
+    }
+    this.subscriptions.clear();
+  }
+}
+
+type FakeAppend = {
+  type: string;
+  id: string;
+  kind: string;
+  version: number;
+  data: Record<string, unknown> & { phase?: string };
+};
+
+type FakeSend = { text: string; options?: { messageId?: string } };
+
+interface FakeAgentState {
+  status: string;
+  archivedAt: string | null;
+  sends: FakeSend[];
+  appends: FakeAppend[];
+}
+
+class FakePaseo {
+  readonly states = new Map<string, FakeAgentState>();
+
+  state(agentId: string): FakeAgentState {
+    let state = this.states.get(agentId);
+    if (!state) {
+      state = { status: "idle", archivedAt: null, sends: [], appends: [] };
+      this.states.set(agentId, state);
+    }
+    return state;
+  }
+
+  sends(agentId: string): FakeSend[] {
+    return this.state(agentId).sends;
+  }
+
+  appends(agentId: string): FakeAppend[] {
+    return this.state(agentId).appends;
+  }
+
+  readonly agents = {
+    ref: (agentId: string) => {
+      const state = this.state(agentId);
+      return {
+        refresh: async () => ({
+          agent: { status: state.status, archivedAt: state.archivedAt },
+        }),
+        send: async (text: string, options?: { messageId?: string }) => {
+          state.sends.push({ text, options });
+        },
+        timeline: {
+          append: async (item: FakeAppend) => {
+            state.appends.push(item);
+            return { seq: state.appends.length, epoch: "epoch_1" };
+          },
+        },
+      };
+    },
+  };
+
+  asApi(): PaseoApi {
+    return this as unknown as PaseoApi;
+  }
+}
+
+interface Harness {
+  repo: string;
+  store: ExperimentStore;
+  backend: FakeBackend;
+  paseo: FakePaseo;
+  outbox: OutboxDispatcher;
+  service: ExperimentsService;
+  tools: Map<string, AgentToolDefinition>;
+  agent(agentId: string): PluginHookAgent;
+  runTool(
+    name: string,
+    input: unknown,
+    agentId: string,
+  ): Promise<{ text?: string; structuredContent?: unknown; isError?: boolean }>;
+  commitSha: string;
+}
+
+function createHarness(t: { after(fn: () => void | Promise<void>): void }): Harness {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-experiments-service-"));
+  const repo = path.join(dir, "repo");
+  execFileSync("git", ["init", "-q", repo]);
+  writeFileSync(path.join(repo, "train.py"), "print('hello')\n", "utf8");
+  execFileSync("git", ["add", "train.py"], { cwd: repo });
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-q",
+      "-m",
+      "initial",
+    ],
+    { cwd: repo },
+  );
+  const commitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo })
+    .toString("utf8")
+    .trim();
+
+  const current = settings();
+  const store = new ExperimentStore(":memory:");
+  const backend = new FakeBackend();
+  const paseo = new FakePaseo();
+  const outbox = new OutboxDispatcher({
+    store,
+    getSettings: () => current,
+    retryIntervalMs: 0,
+  });
+  outbox.attachPaseo(paseo.asApi());
+  const service = new ExperimentsService({
+    store,
+    backend,
+    outbox,
+    getSettings: () => current,
+    snapshotDir: path.join(dir, "snapshots"),
+    eventRetryMs: 5,
+  });
+  const tools = new Map(createExperimentTools(service).map((tool) => [tool.name, tool]));
+
+  t.after(async () => {
+    await service.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const agent = (agentId: string): PluginHookAgent => ({
+    id: agentId,
+    workspaceId: "ws_1",
+    parentAgentId: null,
+    provider: "test",
+    cwd: repo,
+    title: null,
+    background: false,
+    metadata: {},
+  });
+
+  const runTool = async (name: string, input: unknown, agentId: string) => {
+    const tool = tools.get(name);
+    assert.ok(tool, `tool ${name} is registered`);
+    const context: AgentToolContext = {
+      agent: agent(agentId),
+      paseo: paseo.asApi(),
+      signal: new AbortController().signal,
+    };
+    return tool.execute(input, context);
+  };
+
+  return { repo, store, backend, paseo, outbox, service, tools, agent, runTool, commitSha };
+}
+
+async function createAndLaunch(
+  harness: Harness,
+  agentId = "agent_a",
+  title = "Baseline",
+): Promise<{ experimentId: string; runId: string; orxRunId: string }> {
+  const created = await harness.runTool(
+    "exp_create",
+    { title, runCommand: "python train.py", description: "baseline run" },
+    agentId,
+  );
+  assert.equal(created.isError, undefined, created.text);
+  const experiment = (created.structuredContent as { experiment: { id: string } }).experiment;
+  const launched = await harness.runTool("exp_run", { experimentId: experiment.id }, agentId);
+  assert.equal(launched.isError, undefined, launched.text);
+  const run = (launched.structuredContent as { run: { id: string; orxRunId: string } }).run;
+  return { experimentId: experiment.id, runId: run.id, orxRunId: run.orxRunId };
+}
+
+test("closed loop: create, launch, live card refresh while busy, then wake on completion", async (t) => {
+  const harness = createHarness(t);
+  const { experimentId, runId, orxRunId } = await createAndLaunch(harness);
+
+  const experiment = harness.store.getExperiment(experimentId)!;
+  assert.match(experiment.gitRef ?? "", /^refs\/exp\//);
+  assert.equal(experiment.orxExperimentId, "orx_exp_1");
+  assert.equal(experiment.orxProjectId, "orx_project_1");
+
+  const run = harness.store.getRun(runId)!;
+  assert.deepEqual(harness.store.getRunSubscribers(runId), ["agent_a"]);
+  assert.equal(run.commitSha, harness.commitSha);
+  assert.match(run.snapshotPath ?? "", /\.tar$/);
+  assert.match(run.snapshotSha256 ?? "", /^[0-9a-f]{64}$/);
+
+  const initialAppends = harness.paseo.appends("agent_a");
+  assert.ok(initialAppends.length >= 1);
+  assert.equal(initialAppends[0]?.id, `exp-run-${runId}`);
+  assert.equal(initialAppends[0]?.kind, RUN_TIMELINE_KIND);
+  assert.equal(initialAppends[0]?.data.phase, "running");
+
+  harness.outbox.onTurnBefore("agent_a", "ws_1");
+  harness.backend.updateRun(orxRunId, {
+    phase: "running",
+    metrics: [{ key: "loss", value: 0.5, unit: "nats" }],
+    updatedAt: 2_000,
+  });
+  await waitFor(
+    () =>
+      harness.paseo.appends("agent_a").length >= 2 &&
+      harness.paseo.appends("agent_a").at(-1)?.data.phase === "running",
+    "running card update",
+  );
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    resultMarkdown: "Training finished successfully.",
+    endedAt: 3_000,
+    updatedAt: 3_000,
+  });
+  await waitFor(
+    () =>
+      harness.paseo.appends("agent_a").at(-1)?.data.phase === "done" &&
+      harness.store.listPendingOutboxForAgent("agent_a").length === 1,
+    "done card and pending wakeup",
+  );
+  await settle();
+
+  const appends = harness.paseo.appends("agent_a");
+  assert.ok(appends.length >= 3);
+  assert.ok(appends.every((item) => item.id === `exp-run-${runId}`));
+  assert.equal(harness.paseo.sends("agent_a").length, 0, "a busy agent must not be interrupted");
+
+  await harness.outbox.onTurnAfter("agent_a", { kind: "completed" });
+  await waitFor(() => harness.paseo.sends("agent_a").length === 1, "completion wakeup");
+  const wake = harness.paseo.sends("agent_a")[0]!;
+  assert.match(wake.text, new RegExp(runId));
+  assert.match(wake.text, /Baseline/);
+  assert.match(wake.text, /Phase: done/);
+  assert.equal(harness.store.listPendingOutboxForAgent("agent_a").length, 0);
+});
+
+test("cross-agent subscriptions project to and wake both launcher and subscriber", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Sweep");
+
+  assert.ok(harness.paseo.appends("agent_a").length >= 1);
+  assert.equal(harness.paseo.appends("agent_b").length, 0);
+
+  const woke = await harness.runTool("exp_wake", { runId }, "agent_b");
+  assert.equal(woke.isError, undefined, woke.text);
+  assert.deepEqual(harness.store.getRunSubscribers(runId), ["agent_a", "agent_b"]);
+  assert.equal(harness.paseo.appends("agent_b").length, 1);
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    endedAt: 2_000,
+    updatedAt: 2_000,
+  });
+
+  await waitFor(
+    () =>
+      harness.paseo.appends("agent_a").at(-1)?.data.phase === "done" &&
+      harness.paseo.appends("agent_b").at(-1)?.data.phase === "done",
+    "both timeline cards reach done",
+  );
+  await waitFor(
+    () =>
+      harness.paseo.sends("agent_a").length === 1 &&
+      harness.paseo.sends("agent_b").length === 1,
+    "both agents wake",
+  );
+
+  assert.match(harness.paseo.sends("agent_a")[0]!.text, new RegExp(runId));
+  assert.match(harness.paseo.sends("agent_b")[0]!.text, new RegExp(runId));
+});
+
+test("searchAttachments returns valid plugin payload entries with orx URLs", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Searchable run");
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    metrics: [{ key: "accuracy", value: 0.93, unit: "ratio" }],
+    resultMarkdown: "Final accuracy improved.",
+    endedAt: 2_000,
+    updatedAt: 2_000,
+  });
+  await waitFor(() => harness.store.getRun(runId)?.phase === "done", "run done");
+
+  const payload = harness.service.searchAttachments("Searchable");
+  const parsed = PluginAttachmentSearchPayloadSchema.parse(payload);
+  assert.equal(parsed.items.length, 1);
+  const item = parsed.items[0]!;
+  assert.equal(item.identifier, runId);
+  assert.equal(item.url, `orx://run/${runId}`);
+  assert.equal(item.resourceType, RUN_TIMELINE_KIND);
+  assert.match(item.text, /Searchable run/);
+  assert.match(item.text, /Phase: done/);
+  assert.match(item.text, /accuracy=0\.93 ratio/);
+  assert.match(item.text, /Final accuracy improved/);
+});
+
+test("streamLogs replays, follows chunks, and ends with eof", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Streaming");
+
+  harness.backend.appendLog(orxRunId, "epoch 1: loss=0.9\n");
+  const events: Array<{ kind: string; text?: string; offset?: number }> = [];
+  const controller = new AbortController();
+  const streaming = harness.service.streamLogs(
+    runId,
+    0,
+    (event) => {
+      events.push(event);
+    },
+    controller.signal,
+  );
+
+  await waitFor(
+    () => events.some((event) => event.kind === "chunk" && event.text?.includes("epoch 1")),
+    "initial log chunk",
+  );
+
+  harness.backend.appendLog(orxRunId, "epoch 2: loss=0.4\n");
+  harness.backend.emit({ type: "log_grew", orxRunId });
+  await waitFor(
+    () => events.some((event) => event.kind === "chunk" && event.text?.includes("epoch 2")),
+    "followed log chunk",
+  );
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    endedAt: 3_000,
+    updatedAt: 3_000,
+  });
+  await waitFor(() => events.some((event) => event.kind === "eof"), "eof event");
+  await streaming;
+
+  const text = events
+    .filter((event) => event.kind === "chunk")
+    .map((event) => event.text)
+    .join("");
+  assert.match(text, /epoch 1/);
+  assert.match(text, /epoch 2/);
+  assert.equal(events.at(-1)?.kind, "eof");
+});
+
+test("exp_logs on a finished run suppresses the duplicate terminal wakeup", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Read logs");
+
+  harness.backend.appendLog(orxRunId, "all done\n");
+  harness.outbox.onTurnBefore("agent_a", "ws_1");
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    endedAt: 2_000,
+    updatedAt: 2_000,
+  });
+  await waitFor(
+    () =>
+      harness.store.getRun(runId)?.phase === "done" &&
+      harness.store.listPendingOutboxForAgent("agent_a").length === 1,
+    "pending terminal notice",
+  );
+
+  const logs = await harness.runTool("exp_logs", { runId }, "agent_a");
+  assert.equal(logs.isError, undefined, logs.text);
+  assert.match(logs.text ?? "", /all done/);
+  assert.equal(harness.store.listPendingOutboxForAgent("agent_a").length, 0);
+
+  await harness.outbox.onTurnAfter("agent_a", { kind: "completed" });
+  await settle();
+  assert.equal(harness.paseo.sends("agent_a").length, 0);
+});
