@@ -648,3 +648,81 @@ test("exp_logs on a finished run suppresses the duplicate terminal wakeup", asyn
   await settle();
   assert.equal(harness.paseo.sends("agent_a").length, 0);
 });
+
+test("launchRun merges cleanly when SSE inserts the run before submitRun resolves", async (t) => {
+  const harness = createHarness(t);
+  const created = await harness.runTool(
+    "exp_create",
+    { title: "Slurm race test", runCommand: "python train.py" },
+    "agent_a",
+  );
+  assert.equal(created.isError, undefined, created.text);
+  const experimentId = (created.structuredContent as { experiment: { id: string } }).experiment.id;
+
+  // Start the background SSE loop before launching, mirroring a live daemon.
+  harness.service.startEventLoop();
+  await waitFor(() => harness.backend.subscriptions.size === 1, "event loop subscription");
+
+  const originalSubmit = harness.backend.submitRun.bind(harness.backend);
+  harness.backend.submitRun = async (input) => {
+    const initial = await originalSubmit(input);
+    // Simulate a slow remote Slurm submission where SSE already delivers a
+    // newer snapshot (`running`) before `submitRun` returns (`starting`).
+    const sseSnapshot = snapshot({
+      ...initial,
+      phase: "running",
+      backendKind: "slurm_job",
+      backendLabel: "Slurm (hpc3)",
+      host: "hpc3",
+      updatedAt: initial.updatedAt + 500,
+    });
+    harness.backend.snapshots.set(initial.orxRunId, sseSnapshot);
+    harness.backend.emit({
+      type: "run_changed",
+      orxRunId: initial.orxRunId,
+      snapshot: sseSnapshot,
+    });
+    await waitFor(
+      () => harness.store.getRunByOrxId(initial.orxRunId) !== null,
+      "SSE pre-insert",
+    );
+    return {
+      ...initial,
+      phase: "starting",
+      backendKind: "slurm",
+      backendLabel: "Slurm",
+      host: "hpc3",
+    };
+  };
+
+  const launched = await harness.runTool(
+    "exp_run",
+    { experimentId, backend: "slurm", host: "hpc3" },
+    "agent_a",
+  );
+  assert.equal(launched.isError, undefined, launched.text);
+  const runId = (launched.structuredContent as { run: { id: string } }).run.id;
+
+  const stored = harness.store.getRun(runId);
+  assert.ok(stored, "merged run exists");
+  assert.equal(stored.phase, "running", "must not regress newer SSE phase");
+  assert.equal(stored.launchedByAgentId, "agent_a");
+  assert.equal(stored.workspaceId, "ws_1");
+  assert.equal(stored.commitSha, harness.commitSha);
+  assert.ok(stored.snapshotPath, "snapshot metadata preserved");
+  assert.deepEqual(harness.store.getRunSubscribers(runId), ["agent_a"]);
+  assert.ok(harness.paseo.appends("agent_a").length >= 1, "timeline card projected");
+  assert.ok(
+    harness.paseo.appends("agent_a").every((item) => item.id === `exp-run-${runId}`),
+    "timeline card updates the same item id in place",
+  );
+
+  // Completing the run must now wake agent_a via the merged subscription.
+  harness.backend.updateRun(stored.orxRunId!, {
+    phase: "done",
+    exitCode: 0,
+    endedAt: stored.updatedAt + 1_000,
+    updatedAt: stored.updatedAt + 1_000,
+  });
+  await waitFor(() => harness.paseo.sends("agent_a").length === 1, "merged-run wakeup");
+});

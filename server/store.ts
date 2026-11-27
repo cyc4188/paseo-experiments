@@ -662,6 +662,19 @@ export class ExperimentStore {
       .run(runId, agentId, createdAt);
   }
 
+  private phaseRank(phase: RunPhase): number {
+    switch (phase) {
+      case 'submitting':
+        return 0;
+      case 'starting':
+        return 1;
+      case 'running':
+        return 2;
+      default:
+        return 3;
+    }
+  }
+
   createRun(input: CreateRunInput): RunRecord {
     const ts = now();
     const id = input.id ?? randomId('run');
@@ -670,8 +683,69 @@ export class ExperimentStore {
     const contact = input.contact ?? { type: 'live' as const };
     const backendKind = input.backendKind ?? 'local';
     const backendLabel = input.backendLabel ?? backendKind;
+    const incomingPhase: RunPhase = input.phase ?? 'submitting';
 
     return this.tx(() => {
+      const existing = input.orxRunId ? this.getRunByOrxId(input.orxRunId) : null;
+      if (existing) {
+        const keepExistingRuntime =
+          this.phaseRank(existing.phase) > this.phaseRank(incomingPhase) ||
+          (this.phaseRank(existing.phase) === this.phaseRank(incomingPhase) &&
+            existing.updatedAt >= updatedAt);
+        const workspaceId = input.workspaceId ?? existing.workspaceId ?? null;
+        const launchedByAgentId = input.launchedByAgentId ?? existing.launchedByAgentId ?? null;
+        const commitSha = input.commitSha ?? existing.commitSha ?? null;
+        const snapshotPath = input.snapshotPath ?? existing.snapshotPath ?? null;
+        const snapshotSha256 = input.snapshotSha256 ?? existing.snapshotSha256 ?? null;
+        const host = existing.host ?? nullable(input.host);
+        const command = existing.command || input.command;
+
+        this.db
+          .prepare(
+            `UPDATE runs SET
+               experiment_id = ?, project_root = ?, workspace_id = ?, launched_by_agent_id = ?,
+               phase = ?, contact_json = ?, backend_kind = ?, backend_label = ?, host = ?,
+               command = ?, commit_sha = ?, snapshot_path = ?, snapshot_sha256 = ?,
+               exit_code = ?, cancelling = ?, cancel_reason = ?, waiting_reason = ?,
+               cancel_error = ?, lost_reason = ?, result_markdown = ?, metrics_json = ?,
+               flags_json = ?, created_at = ?, started_at = ?, updated_at = ?, ended_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.experimentId || existing.experimentId,
+            input.projectRoot || existing.projectRoot,
+            workspaceId,
+            launchedByAgentId,
+            keepExistingRuntime ? existing.phase : incomingPhase,
+            JSON.stringify(keepExistingRuntime ? existing.contact : contact),
+            keepExistingRuntime ? existing.backendKind : backendKind,
+            keepExistingRuntime ? existing.backendLabel : backendLabel,
+            host,
+            command,
+            commitSha,
+            snapshotPath,
+            snapshotSha256,
+            keepExistingRuntime ? nullable(existing.exitCode) : nullable(input.exitCode),
+            (keepExistingRuntime ? existing.cancelling : Boolean(input.cancelling)) ? 1 : 0,
+            keepExistingRuntime ? nullable(existing.cancelReason) : nullable(input.cancelReason),
+            keepExistingRuntime ? nullable(existing.waitingReason) : nullable(input.waitingReason),
+            keepExistingRuntime ? nullable(existing.cancelError) : nullable(input.cancelError),
+            keepExistingRuntime ? nullable(existing.lostReason) : nullable(input.lostReason),
+            keepExistingRuntime ? nullable(existing.resultMarkdown) : nullable(input.resultMarkdown),
+            JSON.stringify(keepExistingRuntime ? existing.metrics : (input.metrics ?? [])),
+            JSON.stringify(keepExistingRuntime ? existing.flags : (input.flags ?? [])),
+            Math.min(existing.createdAt, createdAt),
+            keepExistingRuntime ? nullable(existing.startedAt) : nullable(input.startedAt),
+            Math.max(existing.updatedAt, updatedAt),
+            keepExistingRuntime ? nullable(existing.endedAt) : nullable(input.endedAt),
+            existing.id,
+          );
+        if (launchedByAgentId) {
+          this.insertSubscription(existing.id, launchedByAgentId, existing.createdAt);
+        }
+        return this.getRun(existing.id)!;
+      }
+
       this.db
         .prepare(
           `INSERT INTO runs (
@@ -689,7 +763,7 @@ export class ExperimentStore {
           input.projectRoot,
           nullable(input.workspaceId),
           nullable(input.launchedByAgentId),
-          input.phase ?? 'submitting',
+          incomingPhase,
           JSON.stringify(contact),
           backendKind,
           backendLabel,
@@ -730,50 +804,56 @@ export class ExperimentStore {
       const snapshotPath = extras.snapshotPath !== undefined ? extras.snapshotPath : (existing.snapshotPath ?? null);
       const snapshotSha256 =
         extras.snapshotSha256 !== undefined ? extras.snapshotSha256 : (existing.snapshotSha256 ?? null);
+      const commitSha = snapshot.commitSha ?? existing.commitSha ?? null;
 
-      this.db
-        .prepare(
-          `UPDATE runs SET
-             orx_run_id = ?, experiment_id = ?, project_root = ?, workspace_id = ?,
-             launched_by_agent_id = ?, phase = ?, contact_json = ?, backend_kind = ?,
-             backend_label = ?, host = ?, command = ?, commit_sha = ?, snapshot_path = ?,
-             snapshot_sha256 = ?, exit_code = ?, cancelling = ?, cancel_reason = ?,
-             waiting_reason = ?, cancel_error = ?, lost_reason = ?, result_markdown = ?,
-             metrics_json = ?, flags_json = ?, created_at = ?, started_at = ?,
-             updated_at = ?, ended_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          snapshot.orxRunId,
-          experimentId,
-          projectRoot,
-          workspaceId,
-          launchedByAgentId,
-          snapshot.phase,
-          JSON.stringify(snapshot.contact),
-          snapshot.backendKind,
-          snapshot.backendLabel,
-          snapshot.host,
-          snapshot.command,
-          snapshot.commitSha,
-          snapshotPath,
-          snapshotSha256,
-          snapshot.exitCode,
-          snapshot.cancelling ? 1 : 0,
-          snapshot.cancelReason,
-          snapshot.waitingReason,
-          snapshot.cancelError,
-          snapshot.lostReason,
-          snapshot.resultMarkdown,
-          JSON.stringify(snapshot.metrics ?? []),
-          JSON.stringify(snapshot.flags ?? []),
-          snapshot.createdAt,
-          snapshot.startedAt,
-          snapshot.updatedAt,
-          snapshot.endedAt,
-          existing.id,
-        );
-      return this.getRun(existing.id)!;
+      return this.tx(() => {
+        this.db
+          .prepare(
+            `UPDATE runs SET
+               orx_run_id = ?, experiment_id = ?, project_root = ?, workspace_id = ?,
+               launched_by_agent_id = ?, phase = ?, contact_json = ?, backend_kind = ?,
+               backend_label = ?, host = ?, command = ?, commit_sha = ?, snapshot_path = ?,
+               snapshot_sha256 = ?, exit_code = ?, cancelling = ?, cancel_reason = ?,
+               waiting_reason = ?, cancel_error = ?, lost_reason = ?, result_markdown = ?,
+               metrics_json = ?, flags_json = ?, created_at = ?, started_at = ?,
+               updated_at = ?, ended_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            snapshot.orxRunId,
+            experimentId,
+            projectRoot,
+            workspaceId,
+            launchedByAgentId,
+            snapshot.phase,
+            JSON.stringify(snapshot.contact),
+            snapshot.backendKind,
+            snapshot.backendLabel,
+            snapshot.host,
+            snapshot.command,
+            commitSha,
+            snapshotPath,
+            snapshotSha256,
+            snapshot.exitCode,
+            snapshot.cancelling ? 1 : 0,
+            snapshot.cancelReason,
+            snapshot.waitingReason,
+            snapshot.cancelError,
+            snapshot.lostReason,
+            snapshot.resultMarkdown,
+            JSON.stringify(snapshot.metrics ?? []),
+            JSON.stringify(snapshot.flags ?? []),
+            snapshot.createdAt,
+            snapshot.startedAt,
+            snapshot.updatedAt,
+            snapshot.endedAt,
+            existing.id,
+          );
+        if (launchedByAgentId) {
+          this.insertSubscription(existing.id, launchedByAgentId, existing.createdAt);
+        }
+        return this.getRun(existing.id)!;
+      });
     }
 
     const experiment = extras.experimentId

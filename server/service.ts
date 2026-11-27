@@ -581,6 +581,12 @@ export class ExperimentsService {
     });
 
     await this.outbox.projectRunToTimelines(run, experiment);
+    if (
+      isTerminalPhase(run.phase) ||
+      run.flags.some((flag) => !flag.settled)
+    ) {
+      await this.outbox.handleRunUpdate(null, run, experiment);
+    }
     this.startEventLoop();
     this.broadcast({ kind: "run_updated", run });
     return run;
