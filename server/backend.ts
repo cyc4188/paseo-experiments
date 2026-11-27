@@ -1,5 +1,8 @@
 import type {
   ComputeHost,
+  ComputeOverview,
+  ComputeTargetId,
+  ComputeTestResult,
   FlagChoice,
   FlagSummary,
   MetricPoint,
@@ -111,6 +114,19 @@ export interface RunBackend {
   ): Promise<BackendRunSnapshot>;
   listComputeHosts(): Promise<ComputeHost[]>;
   retryComputeHost(alias: string): Promise<ComputeHost>;
+  getComputeOverview?(): Promise<ComputeOverview>;
+  setComputeDefault?(backend: ComputeTargetId | null, flavor?: string | null): Promise<ComputeOverview>;
+  getComputeBackend?(backend: ComputeTargetId): Promise<Record<string, unknown>>;
+  configureComputeBackend?(
+    backend: ComputeTargetId,
+    config: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  addSshHost?(command: string): Promise<{ host: string; detail: Record<string, unknown> }>;
+  removeSshHost?(host: string): Promise<{ host: string; detail: Record<string, unknown> }>;
+  testComputeBackend?(
+    backend: ComputeTargetId,
+    options?: { host?: string; container?: string | null; address?: string | null },
+  ): Promise<ComputeTestResult>;
   subscribeEvents(
     onEvent: (event: BackendEvent) => void,
     signal: AbortSignal,

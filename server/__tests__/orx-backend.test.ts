@@ -655,3 +655,130 @@ test("syncOrxExperimentBranch updates unchecked-out orx/* branches and protects 
     await fs.rm(temporary, { recursive: true, force: true });
   }
 });
+
+test("OrxBackend compute settings API manages overview, default, SSH hosts, Slurm, and preflight", async () => {
+  const sshHosts: Array<Record<string, unknown>> = [
+    { host: "hpc3", hostname: "hpc3login", user: "alice", saved: false },
+  ];
+  let defaultBackend = "local";
+  let slurmHost = "hpc3";
+  let slurmPartition = "debug";
+
+  const server = await mockServer((request, response) => {
+    const { pathname } = request.url;
+    const body = request.body;
+    if (request.method === "GET" && pathname === "/api/settings/compute") {
+      return json(response, {
+        defaultBackend,
+        defaultFlavor: null,
+        configuredDefaultBackend: defaultBackend,
+        configuredDefaultFlavor: null,
+        targets: [
+          { id: "local", configured: true, summary: "This host", enabled: true },
+          { id: "ssh", configured: sshHosts.length > 0, summary: `${sshHosts.length} hosts`, enabled: true },
+          { id: "slurm", configured: Boolean(slurmHost), summary: `Login node ${slurmHost}`, enabled: true },
+          { id: "ray", configured: false, summary: "Default localhost:8265", enabled: true },
+        ],
+      });
+    }
+    if (request.method === "GET" && pathname === "/api/settings/local") {
+      return json(response, {
+        hostname: "devbox",
+        os: "macos",
+        arch: "aarch64",
+        chip: "Apple M4",
+        cpuCount: 10,
+        memBytes: 17179869184,
+        gpus: [],
+      });
+    }
+    if (request.method === "POST" && pathname === "/api/settings/compute/default") {
+      const parsed = JSON.parse(body) as { backend: string | null };
+      defaultBackend = parsed.backend ?? "local";
+      return json(response, {
+        defaultBackend,
+        defaultFlavor: null,
+        configuredDefaultBackend: defaultBackend,
+        configuredDefaultFlavor: null,
+        targets: [
+          { id: "local", configured: true, summary: "This host", enabled: true },
+          { id: "slurm", configured: true, summary: `Login node ${slurmHost}`, enabled: true },
+        ],
+      });
+    }
+    if (request.method === "GET" && pathname === "/api/settings/ssh") {
+      return json(response, { hosts: sshHosts, defaultHost: "hpc3" });
+    }
+    if (request.method === "POST" && pathname === "/api/settings/ssh/hosts") {
+      const parsed = JSON.parse(body) as { command: string };
+      assert.match(parsed.command, /10\.0\.0\.5/);
+      sshHosts.push({ host: "gpu-node", hostname: "10.0.0.5", user: "root", saved: true });
+      return json(response, { host: "gpu-node" });
+    }
+    if (request.method === "DELETE" && pathname === "/api/settings/ssh/hosts/gpu-node") {
+      const idx = sshHosts.findIndex((item) => item.host === "gpu-node");
+      if (idx >= 0) sshHosts.splice(idx, 1);
+      return json(response, { ok: true });
+    }
+    if (request.method === "POST" && pathname === "/api/settings/slurm") {
+      const parsed = JSON.parse(body) as { host?: string; partition?: string };
+      if (parsed.host !== undefined) slurmHost = parsed.host;
+      if (parsed.partition !== undefined) slurmPartition = parsed.partition;
+      return json(response, { host: slurmHost, partition: slurmPartition, hosts: sshHosts });
+    }
+    if (request.method === "POST" && pathname === "/api/settings/slurm/preflight") {
+      return json(response, {
+        reachable: true,
+        slurmFound: true,
+        toolsFound: true,
+        partitions: ["acd_u", "debug"],
+        error: null,
+      });
+    }
+    if (request.method === "POST" && pathname === "/api/settings/ray/preflight") {
+      return json(response, {
+        reachable: false,
+        address: "http://127.0.0.1:8265",
+        rayVersion: null,
+        error: "connection refused",
+      });
+    }
+    return json(response, { error: `unexpected ${request.method} ${pathname}` }, 404);
+  });
+
+  try {
+    const backend = new OrxBackend({}, { baseUrl: server.url, token: "test-token" });
+
+    const overview = await backend.getComputeOverview();
+    assert.equal(overview.defaultBackend, "local");
+    assert.equal(overview.targets.length, 4);
+    assert.equal(overview.localHardware?.chip, "Apple M4");
+
+    const updatedDefault = await backend.setComputeDefault("slurm");
+    assert.equal(updatedDefault.defaultBackend, "slurm");
+
+    const added = await backend.addSshHost("ssh root@10.0.0.5");
+    assert.equal(added.host, "gpu-node");
+    assert.equal((added.detail.hosts as unknown[]).length, 2);
+
+    const removed = await backend.removeSshHost("gpu-node");
+    assert.equal(removed.host, "gpu-node");
+    assert.equal((removed.detail.hosts as unknown[]).length, 1);
+
+    const slurmSaved = await backend.configureComputeBackend("slurm", {
+      host: "hpc3",
+      partition: "acd_u",
+    });
+    assert.equal(slurmSaved.partition, "acd_u");
+
+    const slurmTest = await backend.testComputeBackend("slurm", { host: "hpc3" });
+    assert.equal(slurmTest.ready, true);
+    assert.deepEqual(slurmTest.partitions, ["acd_u", "debug"]);
+
+    const rayTest = await backend.testComputeBackend("ray", { address: "http://127.0.0.1:8265" });
+    assert.equal(rayTest.ready, false);
+    assert.match(rayTest.summary, /connection refused/);
+  } finally {
+    await server.close();
+  }
+});

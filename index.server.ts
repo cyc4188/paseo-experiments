@@ -10,16 +10,22 @@ import {
   bootstrapRpc,
   cancelRunRpc,
   chooseFlagRpc,
+  computeOverviewRpc,
   computeStatusRpc,
+  configureComputeBackendRpc,
   createExperimentRpc,
+  getComputeBackendRpc,
   getRunRpc,
   launchRunRpc,
   listExperimentsRpc,
   logStreamSubscription,
+  manageSshHostRpc,
   readLogsRpc,
   retryHostRpc,
   runsEventsSubscription,
   searchRunsRpc,
+  setComputeDefaultRpc,
+  testComputeBackendRpc,
   workspaceSummaryRpc,
 } from "./shared/contracts";
 import {
@@ -122,6 +128,44 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(retryHostRpc, (input, context) => {
     outbox.attachPaseo(context.paseo);
     return service.retryHost(input.alias).then((host) => ({ host }));
+  });
+
+  server.handle(computeOverviewRpc, (_input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.getComputeOverview();
+  });
+
+  server.handle(setComputeDefaultRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.setComputeDefault(input.backend, input.flavor);
+  });
+
+  server.handle(getComputeBackendRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service
+      .getComputeBackend(input.backend)
+      .then((detail) => ({ backend: input.backend, detail }));
+  });
+
+  server.handle(configureComputeBackendRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service
+      .configureComputeBackend(input.backend, input.config)
+      .then((detail) => ({ backend: input.backend, detail }));
+  });
+
+  server.handle(manageSshHostRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.manageSshHost(input);
+  });
+
+  server.handle(testComputeBackendRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.testComputeBackend(input.backend, {
+      host: input.host,
+      container: input.container,
+      address: input.address,
+    });
   });
 
   server.handle(searchRunsRpc, (input, context) => {

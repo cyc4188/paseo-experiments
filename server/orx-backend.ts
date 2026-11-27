@@ -16,8 +16,13 @@ import type {
 } from "./backend";
 import type {
   ComputeHost,
+  ComputeOverview,
+  ComputeTargetId,
+  ComputeTargetSummary,
+  ComputeTestResult,
   FlagChoice,
   FlagSummary,
+  LocalHardwareInfo,
   MetricPoint,
   RunContact,
   RunPhase,
@@ -519,7 +524,18 @@ export class OrxHttpError extends Error {
   readonly body: string;
 
   constructor(status: number, body: string) {
-    super(`orx API returned HTTP ${status}: ${body.slice(0, 500)}`);
+    let detail = body.slice(0, 500);
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        detail = parsed.error.trim();
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        detail = parsed.message.trim();
+      }
+    } catch {
+      // Keep raw text detail when body is not JSON.
+    }
+    super(detail || `orx API returned HTTP ${status}`);
     this.name = "OrxHttpError";
     this.status = status;
     this.body = body;
@@ -1180,6 +1196,342 @@ export class OrxBackend implements RunBackend {
       { method: "POST" },
     );
     return mapComputeHost(raw ?? {});
+  }
+
+  private mapComputeOverview(
+    raw: Record<string, unknown>,
+    localHardware: LocalHardwareInfo | null,
+  ): ComputeOverview {
+    const validTargets = new Set<ComputeTargetId>([
+      "local",
+      "ssh",
+      "slurm",
+      "ray",
+      "k8s",
+      "hf",
+      "modal",
+      "tinker",
+      "vercel",
+      "openresearch",
+    ]);
+    const rawTargets = Array.isArray(raw.targets) ? raw.targets : [];
+    const targets: ComputeTargetSummary[] = [];
+    for (const item of rawTargets) {
+      const record = asRecord(item);
+      const id = asString(record?.id) as ComputeTargetId | null;
+      if (!id || !validTargets.has(id)) continue;
+      targets.push({
+        id,
+        configured: record?.configured === true,
+        summary: asString(record?.summary) ?? "",
+        enabled: record?.enabled !== false,
+        disabledReason: asString(record?.disabledReason),
+        ...(typeof record?.fromEnvironmentTab === "boolean"
+          ? { fromEnvironmentTab: record.fromEnvironmentTab }
+          : {}),
+        ...(typeof record?.signedIn === "boolean" ? { signedIn: record.signedIn } : {}),
+        ...(typeof record?.unverified === "boolean" ? { unverified: record.unverified } : {}),
+      });
+    }
+    return {
+      defaultBackend: asString(raw.defaultBackend) ?? "local",
+      defaultFlavor: asString(raw.defaultFlavor),
+      configuredDefaultBackend: asString(raw.configuredDefaultBackend),
+      configuredDefaultFlavor: asString(raw.configuredDefaultFlavor),
+      targets,
+      localHardware,
+    };
+  }
+
+  private async fetchLocalHardware(): Promise<LocalHardwareInfo | null> {
+    try {
+      const raw = asRecord(await this.requestJson<Record<string, unknown>>("/api/settings/local"));
+      if (!raw) return null;
+      return {
+        hostname: asString(raw.hostname),
+        os: asString(raw.os),
+        arch: asString(raw.arch),
+        chip: asString(raw.chip),
+        cpuCount: asNumber(raw.cpuCount),
+        memBytes: asNumber(raw.memBytes),
+        gpus: Array.isArray(raw.gpus) ? raw.gpus : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getComputeOverview(): Promise<ComputeOverview> {
+    const [raw, localHardware] = await Promise.all([
+      this.requestJson<Record<string, unknown>>("/api/settings/compute"),
+      this.fetchLocalHardware(),
+    ]);
+    return this.mapComputeOverview(raw ?? {}, localHardware);
+  }
+
+  async setComputeDefault(
+    backend: ComputeTargetId | null,
+    flavor?: string | null,
+  ): Promise<ComputeOverview> {
+    const [raw, localHardware] = await Promise.all([
+      this.postJson("/api/settings/compute/default", {
+        backend,
+        flavor: flavor ?? null,
+      }),
+      this.fetchLocalHardware(),
+    ]);
+    return this.mapComputeOverview(asRecord(raw) ?? {}, localHardware);
+  }
+
+  async getComputeBackend(backend: ComputeTargetId): Promise<Record<string, unknown>> {
+    const pathMap: Record<ComputeTargetId, string> = {
+      local: "/api/settings/local",
+      ssh: "/api/settings/ssh",
+      slurm: "/api/settings/slurm",
+      ray: "/api/settings/ray",
+      k8s: "/api/settings/k8s",
+      hf: "/api/settings/hf",
+      modal: "/api/settings/modal",
+      tinker: "/api/settings/tinker",
+      vercel: "/api/settings/vercel",
+      openresearch: "/api/settings/openresearch",
+    };
+    const raw = await this.requestJson<Record<string, unknown>>(pathMap[backend]);
+    return asRecord(raw) ?? {};
+  }
+
+  async configureComputeBackend(
+    backend: ComputeTargetId,
+    config: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    switch (backend) {
+      case "ssh": {
+        if (Object.prototype.hasOwnProperty.call(config, "defaultHost")) {
+          const host =
+            typeof config.defaultHost === "string" && config.defaultHost.trim()
+              ? config.defaultHost.trim()
+              : null;
+          await this.postJson("/api/settings/ssh/default", { host });
+        }
+        if (
+          typeof config.host === "string" &&
+          config.host.trim() &&
+          (Object.prototype.hasOwnProperty.call(config, "container") ||
+            Object.prototype.hasOwnProperty.call(config, "remoteRoot") ||
+            Object.prototype.hasOwnProperty.call(config, "keepRemoteRuns"))
+        ) {
+          const body: Record<string, unknown> = { host: config.host.trim() };
+          if (Object.prototype.hasOwnProperty.call(config, "container")) {
+            body.container =
+              typeof config.container === "string" && config.container.trim()
+                ? config.container.trim()
+                : null;
+          }
+          if (Object.prototype.hasOwnProperty.call(config, "remoteRoot")) {
+            body.remoteRoot = typeof config.remoteRoot === "string" ? config.remoteRoot.trim() : "";
+          }
+          if (typeof config.keepRemoteRuns === "boolean") {
+            body.keepRemoteRuns = config.keepRemoteRuns;
+          }
+          await this.postJson("/api/settings/ssh", body);
+        }
+        return this.getComputeBackend("ssh");
+      }
+      case "slurm": {
+        const raw = await this.postJson("/api/settings/slurm", config);
+        return asRecord(raw) ?? {};
+      }
+      case "ray": {
+        const raw = await this.postJson("/api/settings/ray", config);
+        return asRecord(raw) ?? {};
+      }
+      case "k8s": {
+        const raw = await this.postJson("/api/settings/k8s", config);
+        return asRecord(raw) ?? {};
+      }
+      case "hf": {
+        const raw = await this.postJson("/api/settings/hf", {
+          token: asString(config.token) ?? "",
+        });
+        return asRecord(raw) ?? {};
+      }
+      case "modal": {
+        const raw = await this.postJson("/api/settings/modal", {
+          tokenId: asString(config.tokenId) ?? "",
+          tokenSecret: asString(config.tokenSecret) ?? "",
+        });
+        return asRecord(raw) ?? {};
+      }
+      case "tinker": {
+        const raw = await this.postJson("/api/settings/tinker", {
+          key: asString(config.key) ?? "",
+        });
+        return asRecord(raw) ?? {};
+      }
+      case "vercel": {
+        const raw = await this.postJson("/api/settings/vercel", config);
+        return asRecord(raw) ?? {};
+      }
+      case "openresearch": {
+        if (config.action === "addSshKey") {
+          await this.postJson("/api/settings/openresearch/ssh-key", {});
+        }
+        return this.getComputeBackend("openresearch");
+      }
+      case "local":
+      default:
+        return this.getComputeBackend(backend);
+    }
+  }
+
+  async addSshHost(command: string): Promise<{ host: string; detail: Record<string, unknown> }> {
+    const created = asRecord(await this.postJson("/api/settings/ssh/hosts", { command }));
+    const host = asString(created?.host) ?? "";
+    const detail = await this.getComputeBackend("ssh");
+    return { host, detail };
+  }
+
+  async removeSshHost(host: string): Promise<{ host: string; detail: Record<string, unknown> }> {
+    await this.requestJson(`/api/settings/ssh/hosts/${encodeURIComponent(host)}`, {
+      method: "DELETE",
+    });
+    const detail = await this.getComputeBackend("ssh");
+    return { host, detail };
+  }
+
+  async testComputeBackend(
+    backend: ComputeTargetId,
+    options: { host?: string; container?: string | null; address?: string | null } = {},
+  ): Promise<ComputeTestResult> {
+    switch (backend) {
+      case "ssh": {
+        const host = options.host?.trim();
+        if (!host) throw new Error("Choose an SSH host to test.");
+        const raw = asRecord(
+          await this.postJson("/api/settings/ssh/preflight", {
+            host,
+            container: options.container ?? null,
+          }),
+        ) ?? {};
+        const container = asRecord(raw.container);
+        const ready =
+          raw.reachable === true &&
+          raw.toolsFound === true &&
+          (!container || container.ready === true);
+        const error =
+          asString(raw.error) ??
+          (container && container.ready === false ? asString(container.error) : null);
+        const summary = ready
+          ? `Connected to ${host} (bash/tar ready)`
+          : error ?? `Could not verify ${host}`;
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "slurm": {
+        const host = options.host?.trim();
+        if (!host) throw new Error("Choose a Slurm login node to test.");
+        const raw = asRecord(
+          await this.postJson("/api/settings/slurm/preflight", { host }),
+        ) ?? {};
+        const partitions = Array.isArray(raw.partitions)
+          ? raw.partitions.filter((item): item is string => typeof item === "string")
+          : [];
+        const ready =
+          raw.reachable === true && raw.slurmFound === true && raw.toolsFound === true;
+        const error = asString(raw.error);
+        const summary = ready
+          ? `Slurm ready on ${host}${partitions.length > 0 ? ` (${partitions.length} partitions)` : ""}`
+          : !raw.reachable
+            ? error ?? `Cannot reach ${host}`
+            : !raw.slurmFound
+              ? `Slurm CLI (sbatch/squeue) not found on ${host}`
+              : `Missing bash/tar tools on ${host}`;
+        return { backend, ready, summary, error, partitions, detail: raw };
+      }
+      case "ray": {
+        const raw = asRecord(
+          await this.postJson("/api/settings/ray/preflight", {
+            address: options.address ?? null,
+          }),
+        ) ?? {};
+        const ready = raw.reachable === true;
+        const version = asString(raw.rayVersion);
+        const address = asString(raw.address) ?? options.address ?? "";
+        const error = asString(raw.error);
+        const summary = ready
+          ? `Ray ${version ?? "cluster"} reachable at ${address}`
+          : error ?? `Could not reach Ray at ${address}`;
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "k8s": {
+        const raw = await this.getComputeBackend("k8s");
+        const preflight = asRecord(raw.preflight);
+        const ready =
+          preflight?.reachable === true &&
+          preflight?.canCreateJobs === true &&
+          preflight?.canPatchJobs === true;
+        const error = asString(preflight?.error);
+        const summary = ready
+          ? `Cluster ready (namespace ${asString(raw.namespace) ?? "default"})`
+          : error ?? "Cluster not ready or missing job permissions";
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "hf": {
+        const raw = await this.getComputeBackend("hf");
+        const ready =
+          raw.validationStatus === "valid" &&
+          raw.jobsWrite !== false &&
+          raw.sourceStaging === true;
+        const error = asString(raw.validationError) ?? asString(raw.sourceStagingError);
+        const summary = ready
+          ? `Authenticated as ${asString(raw.username) ?? "Hugging Face user"}`
+          : error ?? `Status: ${asString(raw.validationStatus) ?? "missing"}`;
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "tinker": {
+        const raw = await this.getComputeBackend("tinker");
+        const ready = raw.validationStatus === "valid";
+        const summary = ready
+          ? "Tinker API key is valid"
+          : `Status: ${asString(raw.validationStatus) ?? "missing"}`;
+        return { backend, ready, summary, error: ready ? null : summary, detail: raw };
+      }
+      case "modal": {
+        const raw = await this.getComputeBackend("modal");
+        const ready = raw.tokenConfigured === true;
+        const summary = ready ? "Modal token configured" : "No Modal token configured";
+        return { backend, ready, summary, error: ready ? null : summary, detail: raw };
+      }
+      case "openresearch": {
+        const raw = await this.getComputeBackend("openresearch");
+        const ready =
+          raw.loggedIn === true && raw.sshKeyStatus === "matched" && !asString(raw.error);
+        const error = asString(raw.error);
+        const summary = ready
+          ? "Signed in and local SSH key registered"
+          : raw.loggedIn !== true
+            ? "Not signed in — run `orx login` in terminal"
+            : `SSH key status: ${asString(raw.sshKeyStatus) ?? "unknown"}`;
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "vercel": {
+        const raw = await this.getComputeBackend("vercel");
+        const error = asString(raw.error);
+        const ready = raw.configured === true && !error;
+        const summary = ready ? "Vercel configured" : error ?? "No Vercel token configured";
+        return { backend, ready, summary, error, detail: raw };
+      }
+      case "local":
+      default: {
+        const raw = await this.getComputeBackend("local");
+        return {
+          backend: "local",
+          ready: true,
+          summary: `Local machine ready (${asString(raw.chip) ?? asString(raw.arch) ?? "CPU"})`,
+          error: null,
+          detail: raw,
+        };
+      }
+    }
   }
 
   async subscribeEvents(

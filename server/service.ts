@@ -7,6 +7,9 @@ import type { ExperimentsSettings } from "../shared/settings";
 import type {
   ActiveCounts,
   ComputeHost,
+  ComputeOverview,
+  ComputeTargetId,
+  ComputeTestResult,
   ExperimentRecord,
   ExperimentScope,
   FlagChoice,
@@ -771,6 +774,78 @@ export class ExperimentsService {
 
   async retryHost(alias: string): Promise<ComputeHost> {
     return this.backend.retryComputeHost(alias);
+  }
+
+  async getComputeOverview(): Promise<ComputeOverview> {
+    await this.backend.ensureReady();
+    if (!this.backend.getComputeOverview) {
+      return {
+        defaultBackend: this.getSettings().defaultBackend,
+        defaultFlavor: null,
+        configuredDefaultBackend: this.getSettings().defaultBackend,
+        configuredDefaultFlavor: null,
+        targets: [],
+        localHardware: null,
+      };
+    }
+    return this.backend.getComputeOverview();
+  }
+
+  async setComputeDefault(
+    backend: ComputeTargetId | null,
+    flavor?: string | null,
+  ): Promise<ComputeOverview> {
+    await this.backend.ensureReady();
+    if (!this.backend.setComputeDefault) {
+      throw new Error("Current backend does not support setting compute defaults.");
+    }
+    return this.backend.setComputeDefault(backend, flavor);
+  }
+
+  async getComputeBackend(backend: ComputeTargetId): Promise<Record<string, unknown>> {
+    await this.backend.ensureReady();
+    if (!this.backend.getComputeBackend) {
+      throw new Error("Current backend does not expose compute target settings.");
+    }
+    return this.backend.getComputeBackend(backend);
+  }
+
+  async configureComputeBackend(
+    backend: ComputeTargetId,
+    config: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    await this.backend.ensureReady();
+    if (!this.backend.configureComputeBackend) {
+      throw new Error("Current backend does not support configuring compute targets.");
+    }
+    return this.backend.configureComputeBackend(backend, config);
+  }
+
+  async manageSshHost(
+    input: { action: "add"; command: string } | { action: "remove"; host: string },
+  ): Promise<{ host: string; detail: Record<string, unknown> }> {
+    await this.backend.ensureReady();
+    if (input.action === "add") {
+      if (!this.backend.addSshHost) {
+        throw new Error("Current backend does not support adding SSH hosts.");
+      }
+      return this.backend.addSshHost(input.command);
+    }
+    if (!this.backend.removeSshHost) {
+      throw new Error("Current backend does not support removing SSH hosts.");
+    }
+    return this.backend.removeSshHost(input.host);
+  }
+
+  async testComputeBackend(
+    backend: ComputeTargetId,
+    options?: { host?: string; container?: string | null; address?: string | null },
+  ): Promise<ComputeTestResult> {
+    await this.backend.ensureReady();
+    if (!this.backend.testComputeBackend) {
+      throw new Error("Current backend does not support compute preflight tests.");
+    }
+    return this.backend.testComputeBackend(backend, options);
   }
 
   /**

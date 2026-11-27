@@ -11,18 +11,27 @@ import { Pressable, Text, View } from "react-native";
 import {
   bootstrapRpc,
   cancelRunRpc,
+  computeOverviewRpc,
   computeStatusRpc,
   retryHostRpc,
   runsEventsSubscription,
+  setComputeDefaultRpc,
 } from "../shared/contracts";
 import type {
   ComputeHost,
   ComputeHostStatus,
+  ComputeTargetId,
+  ComputeTargetSummary,
   RunContact,
   RunPhase,
   RunRecord,
 } from "../shared/types";
 import type { PluginTheme } from "@getpaseo/plugin";
+import {
+  ComputeTargetDetail,
+  TARGET_META,
+  formatLocalHardwareSummary,
+} from "./ComputeTargetDetail";
 
 type Theme = PluginTheme;
 type Tone = "muted" | "accent" | "success" | "warning" | "danger";
@@ -430,18 +439,93 @@ function RunRow(props: RunRowProps) {
   );
 }
 
+interface TargetCardProps {
+  target: ComputeTargetSummary;
+  isDefault: boolean;
+  summaryOverride?: string | null;
+  attention?: string | null;
+  theme: Theme;
+  compact: boolean;
+  onOpen(): void;
+}
+
+function TargetCard(props: TargetCardProps) {
+  const { target, isDefault, summaryOverride, attention, theme, compact, onOpen } = props;
+  const meta = TARGET_META[target.id];
+  const summary = summaryOverride ?? target.summary;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={meta.label}
+      disabled={!target.enabled}
+      onPress={onOpen}
+      style={({ pressed }) => [
+        {
+          flexGrow: 1,
+          flexBasis: compact ? "100%" : 240,
+          borderColor: isDefault
+            ? theme.colors.accent
+            : attention
+              ? theme.colors.statusWarning
+              : theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 12,
+          padding: 14,
+          gap: 8,
+          backgroundColor: theme.colors.surface1,
+          opacity: !target.enabled ? 0.5 : pressed ? 0.8 : 1,
+        },
+      ]}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700", flexShrink: 1 }}>
+          {meta.label}
+        </Text>
+        {isDefault ? (
+          <Badge label="Default" tone="accent" theme={theme} />
+        ) : target.configured ? (
+          <Badge label="Ready" tone="success" theme={theme} />
+        ) : (
+          <Badge label="Set up" tone="muted" theme={theme} />
+        )}
+      </View>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+        {meta.description}
+      </Text>
+      <Text style={{ color: theme.colors.foreground, fontSize: 12 }} numberOfLines={2}>
+        {summary}
+      </Text>
+      {attention ? (
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}>
+          {attention}
+        </Text>
+      ) : null}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
+        <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+          {target.configured ? "Configure →" : `${meta.setupLabel} →`}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
 export function ComputeScreen(props: PluginScreenProps) {
   const { theme, layout, navigation } = props;
   const compact = layout.compact;
 
   const statusRpc = useRpc(computeStatusRpc);
+  const overviewRpc = useRpc(computeOverviewRpc);
+  const setDefaultRpc = useRpc(setComputeDefaultRpc);
   const bootstrap = useRpc(bootstrapRpc);
   const retryHost = useRpc(retryHostRpc);
   const cancelRun = useRpc(cancelRunRpc);
   const toast = useToast();
 
   const [now, setNow] = useState(() => Date.now());
+  const [selectedTarget, setSelectedTarget] = useState<ComputeTargetId | null>(null);
   const [bootstrapping, setBootstrapping] = useState(false);
+  const [settingDefault, setSettingDefault] = useState(false);
   const [retryingAlias, setRetryingAlias] = useState(null as string | null);
   const [cancellingRunId, setCancellingRunId] = useState(null as string | null);
 
@@ -456,11 +540,23 @@ export function ComputeScreen(props: PluginScreenProps) {
     refetchOnMount: "always",
   });
 
+  const overviewQuery = useQuery({
+    queryKey: ["paseo-experiments", "computeOverview"],
+    queryFn: () => overviewRpc({}),
+    refetchOnMount: "always",
+    enabled: query.data?.orxAvailable !== false,
+  });
+
   useSubscription(runsEventsSubscription, {}, () => {
     void query.refetch();
   });
 
   const status = query.data;
+  const overview = overviewQuery.data;
+
+  const refreshAll = async () => {
+    await Promise.all([query.refetch(), overviewQuery.refetch()]);
+  };
 
   const handleBootstrap = async () => {
     if (bootstrapping) return;
@@ -472,11 +568,27 @@ export function ComputeScreen(props: PluginScreenProps) {
       } else {
         toast.error("Engine is not available. Install orx and check the binary path in Settings.");
       }
-      await query.refetch();
+      await refreshAll();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to check the engine");
     } finally {
       setBootstrapping(false);
+    }
+  };
+
+  const handleSetDefault = async (backend: ComputeTargetId) => {
+    if (settingDefault) return;
+    setSettingDefault(true);
+    try {
+      await setDefaultRpc({ backend, flavor: null });
+      toast.show(`Default compute target set to ${TARGET_META[backend].label}`, {
+        variant: "success",
+      });
+      await overviewQuery.refetch();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not update default compute");
+    } finally {
+      setSettingDefault(false);
     }
   };
 
@@ -533,7 +645,7 @@ export function ComputeScreen(props: PluginScreenProps) {
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
           {query.error instanceof Error ? query.error.message : "Unknown error"}
         </Text>
-        <ActionButton label="Retry" onPress={() => void query.refetch()} theme={theme} tone="primary" />
+        <ActionButton label="Retry" onPress={() => void refreshAll()} theme={theme} tone="primary" />
       </View>
     );
   }
@@ -543,6 +655,54 @@ export function ComputeScreen(props: PluginScreenProps) {
   const attentionHosts = hosts.filter(
     (host) => host.status === "backoff" || host.status === "needs_auth",
   );
+  const needsAuthHosts = hosts.filter((host) => host.status === "needs_auth");
+  const defaultBackend = overview?.defaultBackend ?? "local";
+  const orderedTargets = [...(overview?.targets ?? [])].sort(
+    (a, b) => Number(b.id === defaultBackend) - Number(a.id === defaultBackend),
+  );
+  const configuredTargets = orderedTargets.filter((target) => target.configured);
+  const availableTargets = orderedTargets.filter((target) => !target.configured);
+  const localSummary = formatLocalHardwareSummary(overview?.localHardware);
+
+  if (selectedTarget) {
+    return (
+      <ScrollView
+        style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+        contentContainerStyle={{ padding: compact ? 14 : 24, gap: 18 }}
+      >
+        <ComputeTargetDetail
+          backend={selectedTarget}
+          isDefault={defaultBackend === selectedTarget}
+          theme={theme}
+          compact={compact}
+          settingDefault={settingDefault}
+          onBack={() => setSelectedTarget(null)}
+          onSetDefault={(backend) => void handleSetDefault(backend)}
+          onSelectTarget={(backend) => setSelectedTarget(backend)}
+          onOverviewChanged={refreshAll}
+        />
+      </ScrollView>
+    );
+  }
+
+  const renderTarget = (target: ComputeTargetSummary) => (
+    <TargetCard
+      key={target.id}
+      target={target}
+      isDefault={defaultBackend === target.id}
+      summaryOverride={target.id === "local" ? localSummary : undefined}
+      attention={
+        target.id === "ssh" && needsAuthHosts.length > 0
+          ? needsAuthHosts.length === 1
+            ? `${needsAuthHosts[0].alias} needs auth`
+            : `${needsAuthHosts.length} hosts need auth`
+          : null
+      }
+      theme={theme}
+      compact={compact}
+      onOpen={() => setSelectedTarget(target.id)}
+    />
+  );
 
   return (
     <ScrollView
@@ -550,20 +710,43 @@ export function ComputeScreen(props: PluginScreenProps) {
       contentContainerStyle={{ padding: compact ? 14 : 24, gap: 18 }}
     >
       <View style={{ gap: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <View
+          style={{
+            flexDirection: compact ? "column" : "row",
+            alignItems: compact ? "flex-start" : "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
           <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>
             Compute
           </Text>
-          <ActionButton
-            label={bootstrapping ? "Checking..." : "Refresh"}
-            onPress={() => void handleBootstrap()}
-            disabled={bootstrapping || query.isFetching}
-            theme={theme}
-            tone="primary"
-          />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {status?.orxAvailable ? (
+              <>
+                <ActionButton
+                  label="+ Add SSH host"
+                  onPress={() => setSelectedTarget("ssh")}
+                  theme={theme}
+                />
+                <ActionButton
+                  label="Configure Slurm"
+                  onPress={() => setSelectedTarget("slurm")}
+                  theme={theme}
+                />
+              </>
+            ) : null}
+            <ActionButton
+              label={bootstrapping ? "Checking..." : "Refresh"}
+              onPress={() => void handleBootstrap()}
+              disabled={bootstrapping || query.isFetching}
+              theme={theme}
+              tone="primary"
+            />
+          </View>
         </View>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-          Engine health, compute hosts, and active runs across every project on this host.
+          Connect compute backends, choose your default run target, and monitor active runs across projects.
         </Text>
       </View>
 
@@ -571,6 +754,96 @@ export function ComputeScreen(props: PluginScreenProps) {
         <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
           Refresh failed: {query.error instanceof Error ? query.error.message : "Unknown error"}
         </Text>
+      ) : null}
+
+      {status?.orxAvailable && overview ? (
+        <>
+          <View style={{ gap: 10 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+              Default Compute Target
+            </Text>
+            <Card theme={theme}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                Choose where new experiment runs execute by default when no backend override is specified.
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                {orderedTargets.map((target) => {
+                  const selected = defaultBackend === target.id;
+                  return (
+                    <Pressable
+                      key={target.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Default ${TARGET_META[target.id].label}`}
+                      disabled={settingDefault}
+                      onPress={() => void handleSetDefault(target.id)}
+                      style={({ pressed }) => [
+                        {
+                          paddingVertical: 6,
+                          paddingHorizontal: 11,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: selected ? theme.colors.accent : theme.colors.surface2,
+                          opacity: settingDefault ? 0.5 : pressed ? 0.72 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color: selected ? theme.colors.accentForeground : theme.colors.foreground,
+                          fontSize: 12,
+                          fontWeight: selected ? "700" : "500",
+                        }}
+                      >
+                        {TARGET_META[target.id].label}
+                        {!target.configured && !selected ? " (unconfigured)" : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </Card>
+          </View>
+
+          <View style={{ gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+                Ready to Use
+              </Text>
+              <Badge label={`${configuredTargets.length}`} tone="success" theme={theme} />
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+              {configuredTargets.map(renderTarget)}
+            </View>
+          </View>
+
+          {availableTargets.length > 0 ? (
+            <View style={{ gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
+                  More Compute Options
+                </Text>
+                <Badge label={`${availableTargets.length}`} tone="muted" theme={theme} />
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+                {availableTargets.map(renderTarget)}
+              </View>
+            </View>
+          ) : null}
+        </>
+      ) : status?.orxAvailable && overviewQuery.isLoading ? (
+        <Card theme={theme}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+            Loading compute targets from OpenResearch...
+          </Text>
+        </Card>
+      ) : status?.orxAvailable && overviewQuery.isError ? (
+        <Card theme={theme}>
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+            Could not load compute targets:{" "}
+            {overviewQuery.error instanceof Error ? overviewQuery.error.message : "Unknown error"}
+          </Text>
+        </Card>
       ) : null}
 
       <View style={{ gap: 10 }}>
@@ -644,18 +917,28 @@ export function ComputeScreen(props: PluginScreenProps) {
       </View>
 
       <View style={{ gap: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
-            Hosts and Auth Breaker
+            Live Hosts and Auth Breaker
           </Text>
-          {attentionHosts.length > 0 ? (
-            <Badge label={`${attentionHosts.length} need attention`} tone="warning" theme={theme} />
-          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {attentionHosts.length > 0 ? (
+              <Badge label={`${attentionHosts.length} need attention`} tone="warning" theme={theme} />
+            ) : null}
+            {status?.orxAvailable ? (
+              <ActionButton
+                compact
+                label="Manage SSH"
+                onPress={() => setSelectedTarget("ssh")}
+                theme={theme}
+              />
+            ) : null}
+          </View>
         </View>
         <Card theme={theme}>
           {hosts.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-              No SSH or Slurm hosts are configured.
+              No active SSH/Slurm control connections right now. Open SSH or Slurm above to add hosts or configure cluster defaults.
             </Text>
           ) : (
             <View style={{ gap: 10 }}>

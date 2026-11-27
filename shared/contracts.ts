@@ -8,6 +8,9 @@ import { z } from "zod";
 import {
   ActiveCountsSchema,
   ComputeHostSchema,
+  ComputeOverviewSchema,
+  ComputeTargetIdSchema,
+  ComputeTestResultSchema,
   ExperimentRecordSchema,
   ExperimentScopeSchema,
   FlagChoiceSchema,
@@ -185,6 +188,73 @@ export const retryHostRpc = defineRpc({
   output: z.object({
     host: ComputeHostSchema,
   }),
+});
+
+export const computeOverviewRpc = defineRpc({
+  name: "experiments.compute_overview",
+  input: z.object({}),
+  output: ComputeOverviewSchema,
+});
+
+export const setComputeDefaultRpc = defineRpc({
+  name: "experiments.compute_set_default",
+  input: z.object({
+    backend: ComputeTargetIdSchema.nullable(),
+    flavor: z.string().nullable().optional(),
+  }),
+  output: ComputeOverviewSchema,
+});
+
+export const getComputeBackendRpc = defineRpc({
+  name: "experiments.compute_get_backend",
+  input: z.object({
+    backend: ComputeTargetIdSchema,
+  }),
+  output: z.object({
+    backend: ComputeTargetIdSchema,
+    detail: z.record(z.string(), z.unknown()),
+  }),
+});
+
+export const configureComputeBackendRpc = defineRpc({
+  name: "experiments.compute_configure_backend",
+  input: z.object({
+    backend: ComputeTargetIdSchema,
+    config: z.record(z.string(), z.unknown()),
+  }),
+  output: z.object({
+    backend: ComputeTargetIdSchema,
+    detail: z.record(z.string(), z.unknown()),
+  }),
+});
+
+export const manageSshHostRpc = defineRpc({
+  name: "experiments.compute_manage_ssh_host",
+  input: z.discriminatedUnion("action", [
+    z.object({
+      action: z.literal("add"),
+      command: z.string().min(1),
+    }),
+    z.object({
+      action: z.literal("remove"),
+      host: z.string().min(1),
+    }),
+  ]),
+  output: z.object({
+    host: z.string(),
+    detail: z.record(z.string(), z.unknown()),
+  }),
+});
+
+export const testComputeBackendRpc = defineRpc({
+  name: "experiments.compute_test_backend",
+  input: z.object({
+    backend: ComputeTargetIdSchema,
+    host: z.string().optional(),
+    container: z.string().nullable().optional(),
+    address: z.string().nullable().optional(),
+  }),
+  output: ComputeTestResultSchema,
 });
 
 export const logStreamSubscription = defineSubscription({

@@ -155,6 +155,95 @@ export const ComputeHostSchema = z.object({
 });
 export type ComputeHost = z.infer<typeof ComputeHostSchema>;
 
+export const ComputeTargetIdSchema = z.enum([
+  "local",
+  "ssh",
+  "slurm",
+  "ray",
+  "k8s",
+  "hf",
+  "modal",
+  "tinker",
+  "vercel",
+  "openresearch",
+]);
+export type ComputeTargetId = z.infer<typeof ComputeTargetIdSchema>;
+
+export const ComputeTargetSummarySchema = z.object({
+  id: ComputeTargetIdSchema,
+  configured: z.boolean(),
+  summary: z.string(),
+  enabled: z.boolean().default(true),
+  disabledReason: z.string().nullable().optional(),
+  fromEnvironmentTab: z.boolean().optional(),
+  signedIn: z.boolean().optional(),
+  unverified: z.boolean().optional(),
+});
+export type ComputeTargetSummary = z.infer<typeof ComputeTargetSummarySchema>;
+
+export const LocalHardwareInfoSchema = z.object({
+  hostname: z.string().nullable().optional(),
+  os: z.string().nullable().optional(),
+  arch: z.string().nullable().optional(),
+  chip: z.string().nullable().optional(),
+  cpuCount: z.number().nullable().optional(),
+  memBytes: z.number().nullable().optional(),
+  gpus: z.array(z.unknown()).default([]),
+});
+export type LocalHardwareInfo = z.infer<typeof LocalHardwareInfoSchema>;
+
+export const ComputeOverviewSchema = z.object({
+  defaultBackend: z.string(),
+  defaultFlavor: z.string().nullable().optional(),
+  configuredDefaultBackend: z.string().nullable().optional(),
+  configuredDefaultFlavor: z.string().nullable().optional(),
+  targets: z.array(ComputeTargetSummarySchema),
+  localHardware: LocalHardwareInfoSchema.nullable().optional(),
+});
+export type ComputeOverview = z.infer<typeof ComputeOverviewSchema>;
+
+export const SshHostLastTestSchema = z.object({
+  host: z.string().optional(),
+  reachable: z.boolean(),
+  toolsFound: z.boolean(),
+  missingTools: z.array(z.string()).default([]),
+  error: z.string().nullable().optional(),
+  testedAt: z.number().nullable().optional(),
+  container: z
+    .object({
+      reference: z.string(),
+      ready: z.boolean(),
+      error: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+});
+export type SshHostLastTest = z.infer<typeof SshHostLastTestSchema>;
+
+export const SshHostEntrySchema = z.object({
+  host: z.string(),
+  hostname: z.string().nullable().optional(),
+  user: z.string().nullable().optional(),
+  port: z.string().nullable().optional(),
+  identityFile: z.string().nullable().optional(),
+  saved: z.boolean().optional(),
+  container: z.string().nullable().optional(),
+  remoteRoot: z.string().nullable().optional(),
+  keepRemoteRuns: z.boolean().optional(),
+  lastTest: SshHostLastTestSchema.nullable().optional(),
+});
+export type SshHostEntry = z.infer<typeof SshHostEntrySchema>;
+
+export const ComputeTestResultSchema = z.object({
+  backend: ComputeTargetIdSchema,
+  ready: z.boolean(),
+  summary: z.string(),
+  error: z.string().nullable().optional(),
+  partitions: z.array(z.string()).optional(),
+  detail: z.record(z.string(), z.unknown()).optional(),
+});
+export type ComputeTestResult = z.infer<typeof ComputeTestResultSchema>;
+
 /**
  * Lightweight timeline projection stored in Paseo daemon memory (must stay well below 64 KiB).
  */
