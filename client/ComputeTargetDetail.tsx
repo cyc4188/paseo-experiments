@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Loading, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { Pressable, Switch, Text, TextInput, View } from "react-native";
@@ -23,6 +23,8 @@ type Tone = "muted" | "accent" | "success" | "warning" | "danger";
 
 export interface TargetMeta {
   label: string;
+  shortLabel: string;
+  icon: string;
   description: string;
   setupLabel: string;
 }
@@ -30,52 +32,72 @@ export interface TargetMeta {
 export const TARGET_META: Record<ComputeTargetId, TargetMeta> = {
   local: {
     label: "This machine",
-    description: "Run detached experiments directly on this host.",
-    setupLabel: "Inspect hardware",
+    shortLabel: "Local",
+    icon: "Cpu",
+    description: "Run detached processes directly on this host.",
+    setupLabel: "Hardware",
   },
   ssh: {
     label: "SSH",
-    description: "Run on remote GPU servers via SSH hosts and ~/.ssh/config.",
+    shortLabel: "SSH",
+    icon: "Terminal",
+    description: "Remote GPU servers via saved hosts or ~/.ssh/config.",
     setupLabel: "Add hosts",
   },
   slurm: {
     label: "Slurm",
-    description: "Submit GPU and CPU jobs to an HPC cluster via sbatch.",
-    setupLabel: "Configure cluster",
+    shortLabel: "Slurm",
+    icon: "Server",
+    description: "Submit GPU and CPU cluster jobs through sbatch.",
+    setupLabel: "Configure",
   },
   ray: {
     label: "Ray",
+    shortLabel: "Ray",
+    icon: "Layers",
     description: "Submit jobs to a Ray Jobs / Dashboard endpoint.",
-    setupLabel: "Connect cluster",
+    setupLabel: "Connect",
   },
   k8s: {
     label: "Kubernetes",
-    description: "Run experiments as Kubernetes Jobs using kubectl contexts.",
-    setupLabel: "Choose context",
+    shortLabel: "K8s",
+    icon: "Layers",
+    description: "Launch Kubernetes Jobs from a local kubeconfig context.",
+    setupLabel: "Configure",
   },
   hf: {
     label: "Hugging Face",
-    description: "Launch managed cloud GPU jobs on Hugging Face Jobs.",
+    shortLabel: "HF",
+    icon: "Cloud",
+    description: "Managed cloud GPUs via Hugging Face Jobs.",
     setupLabel: "Add token",
   },
   modal: {
     label: "Modal",
-    description: "Run serverless GPU workloads on Modal.",
+    shortLabel: "Modal",
+    icon: "Cloud",
+    description: "Serverless GPU containers on Modal.",
     setupLabel: "Add token",
   },
   tinker: {
     label: "Tinker",
-    description: "Run training jobs with a Tinker API key.",
-    setupLabel: "Add API key",
+    shortLabel: "Tinker",
+    icon: "Cloud",
+    description: "Managed training runs with a Tinker API key.",
+    setupLabel: "Add key",
   },
   vercel: {
     label: "Vercel",
-    description: "Run sandboxed jobs with a Vercel access token.",
-    setupLabel: "Configure token",
+    shortLabel: "Vercel",
+    icon: "Cloud",
+    description: "Sandboxed execution with a Vercel access token.",
+    setupLabel: "Configure",
   },
   openresearch: {
     label: "OpenResearch Cloud",
-    description: "Provision ephemeral GPU boxes billed to your OpenResearch org.",
+    shortLabel: "Cloud",
+    icon: "Cloud",
+    description: "Ephemeral cloud GPU instances billed to your org.",
     setupLabel: "Check setup",
   },
 };
@@ -87,7 +109,7 @@ export function formatLocalHardwareSummary(hw: LocalHardwareInfo | null | undefi
   else if (hw.os && hw.arch) parts.push(`${hw.os}/${hw.arch}`);
   if (typeof hw.cpuCount === "number" && hw.cpuCount > 0) parts.push(`${hw.cpuCount} CPUs`);
   if (typeof hw.memBytes === "number" && hw.memBytes > 0) {
-    parts.push(`${Math.round(hw.memBytes / (1024 ** 3))} GB RAM`);
+    parts.push(`${Math.round(hw.memBytes / (1024 ** 3))} GB`);
   }
   if (Array.isArray(hw.gpus) && hw.gpus.length > 0) {
     parts.push(`${hw.gpus.length} GPU${hw.gpus.length > 1 ? "s" : ""}`);
@@ -117,35 +139,44 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function badgePalette(theme: Theme, tone: Tone): { color: string; backgroundColor: string } {
+function toneColor(theme: Theme, tone: Tone): string {
   switch (tone) {
     case "success":
-      return { color: theme.colors.statusSuccess, backgroundColor: theme.colors.surface2 };
+      return theme.colors.statusSuccess;
     case "warning":
-      return { color: theme.colors.statusWarning, backgroundColor: theme.colors.surface2 };
+      return theme.colors.statusWarning;
     case "danger":
-      return { color: theme.colors.statusDanger, backgroundColor: theme.colors.surface2 };
+      return theme.colors.statusDanger;
     case "accent":
-      return { color: theme.colors.accent, backgroundColor: theme.colors.surface2 };
+      return theme.colors.accent;
     default:
-      return { color: theme.colors.foregroundMuted, backgroundColor: theme.colors.surface2 };
+      return theme.colors.foregroundMuted;
   }
 }
 
-function PillBadge(props: { label: string; tone: Tone; theme: Theme }) {
-  const palette = badgePalette(props.theme, props.tone);
+function StatusLabel(props: { label: string; tone: Tone; theme: Theme }) {
+  const color = toneColor(props.theme, props.tone);
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: color }} />
+      <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{props.label}</Text>
+    </View>
+  );
+}
+
+function SubtleTag(props: { label: string; theme: Theme }) {
   return (
     <View
       style={{
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: palette.color,
-        backgroundColor: palette.backgroundColor,
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+        borderRadius: 6,
+        backgroundColor: props.theme.colors.surface2,
       }}
     >
-      <Text style={{ color: palette.color, fontSize: 11, fontWeight: "700" }}>{props.label}</Text>
+      <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+        {props.label}
+      </Text>
     </View>
   );
 }
@@ -178,7 +209,7 @@ function Btn(props: {
             : isDanger
               ? theme.colors.statusDanger
               : theme.colors.border,
-          backgroundColor: isPrimary ? theme.colors.accent : theme.colors.surface2,
+          backgroundColor: isPrimary ? theme.colors.accent : theme.colors.surface0,
           opacity: disabled ? 0.45 : pressed ? 0.72 : 1,
         },
       ]}
@@ -200,7 +231,7 @@ function Btn(props: {
   );
 }
 
-function Chip(props: {
+function SelectPill(props: {
   label: string;
   selected: boolean;
   onPress(): void;
@@ -218,19 +249,19 @@ function Chip(props: {
         {
           paddingVertical: 5,
           paddingHorizontal: 10,
-          borderRadius: 999,
+          borderRadius: 7,
           borderWidth: 1,
           borderColor: selected ? theme.colors.accent : theme.colors.border,
-          backgroundColor: selected ? theme.colors.accent : theme.colors.surface2,
-          opacity: disabled ? 0.45 : pressed ? 0.72 : 1,
+          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+          opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
         },
       ]}
     >
       <Text
         style={{
-          color: selected ? theme.colors.accentForeground : theme.colors.foreground,
+          color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
           fontSize: 12,
-          fontWeight: selected ? "700" : "500",
+          fontWeight: selected ? "600" : "500",
         }}
       >
         {label}
@@ -239,7 +270,13 @@ function Chip(props: {
   );
 }
 
-function SectionCard(props: { theme: Theme; title?: string; subtitle?: string; children: ReactNode }) {
+function SectionCard(props: {
+  theme: Theme;
+  title?: string;
+  subtitle?: string;
+  trailing?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <View
       style={{
@@ -252,15 +289,18 @@ function SectionCard(props: { theme: Theme; title?: string; subtitle?: string; c
       }}
     >
       {props.title ? (
-        <View style={{ gap: 2 }}>
-          <Text style={{ color: props.theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
-            {props.title}
-          </Text>
-          {props.subtitle ? (
-            <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>
-              {props.subtitle}
+        <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ color: props.theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
+              {props.title}
             </Text>
-          ) : null}
+            {props.subtitle ? (
+              <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {props.subtitle}
+              </Text>
+            ) : null}
+          </View>
+          {props.trailing ?? null}
         </View>
       ) : null}
       {props.children}
@@ -291,8 +331,8 @@ function Field(props: {
     disabled = false,
   } = props;
   return (
-    <View style={{ gap: 5 }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+    <View style={{ flex: 1, gap: 5, minWidth: 0 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
         {label}
       </Text>
       <TextInput
@@ -322,6 +362,14 @@ function Field(props: {
       {hint ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{hint}</Text>
       ) : null}
+    </View>
+  );
+}
+
+function FieldPair(props: { compact: boolean; children: ReactNode }) {
+  return (
+    <View style={{ flexDirection: props.compact ? "column" : "row", gap: 12 }}>
+      {props.children}
     </View>
   );
 }
@@ -364,11 +412,19 @@ function ToggleRow(props: {
 
 function KeyVal(props: { label: string; value: string; theme: Theme }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-      <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, minWidth: 110 }}>
-        {props.label}
-      </Text>
-      <Text style={{ color: props.theme.colors.foreground, fontSize: 12, flexShrink: 1 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        paddingVertical: 6,
+      }}
+    >
+      <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>{props.label}</Text>
+      <Text
+        style={{ color: props.theme.colors.foreground, fontSize: 12, fontWeight: "500", flexShrink: 1 }}
+      >
         {props.value}
       </Text>
     </View>
@@ -382,16 +438,18 @@ function TestBanner(props: { result: ComputeTestResult | null; theme: Theme }) {
   return (
     <View
       style={{
-        borderColor: color,
+        borderLeftWidth: 3,
+        borderLeftColor: color,
         borderWidth: 1,
+        borderColor: theme.colors.border,
         borderRadius: 8,
         padding: 10,
-        backgroundColor: theme.colors.surface2,
-        gap: 4,
+        backgroundColor: theme.colors.surface0,
+        gap: 3,
       }}
     >
       <Text style={{ color, fontSize: 12, fontWeight: "700" }}>
-        {result.ready ? "Preflight passed" : "Preflight failed"}
+        {result.ready ? "Connection verified" : "Preflight check failed"}
       </Text>
       <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{result.summary}</Text>
       {result.error && result.error !== result.summary ? (
@@ -410,8 +468,9 @@ function SshDetail(props: {
   theme: Theme;
   compact: boolean;
   onSaved(): Promise<void>;
+  onJumpToSlurm(): void;
 }) {
-  const { detail, theme, compact, onSaved } = props;
+  const { detail, theme, compact, onSaved, onJumpToSlurm } = props;
   const manageHost = useRpc(manageSshHostRpc);
   const configure = useRpc(configureComputeBackendRpc);
   const testBackend = useRpc(testComputeBackendRpc);
@@ -447,7 +506,7 @@ function SshDetail(props: {
     try {
       const result = await manageHost({ action: "add", command });
       setNewCommand("");
-      toast.show(`Added SSH host ${result.host}`, { variant: "success" });
+      toast.show(`Added ${result.host}`, { variant: "success" });
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -461,7 +520,7 @@ function SshDetail(props: {
     try {
       await manageHost({ action: "remove", host });
       if (editingHost === host) setEditingHost(null);
-      toast.show(`Removed SSH host ${host}`, { variant: "info" });
+      toast.show(`Removed ${host}`, { variant: "info" });
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -474,7 +533,7 @@ function SshDetail(props: {
     setBusyHost(host ?? "__none__");
     try {
       await configure({ backend: "ssh", config: { defaultHost: host } });
-      toast.show(host ? `Default SSH host set to ${host}` : "Cleared default SSH host", {
+      toast.show(host ? `Default SSH host: ${host}` : "Cleared default SSH host", {
         variant: "success",
       });
       await onSaved();
@@ -497,7 +556,7 @@ function SshDetail(props: {
           keepRemoteRuns: editKeepRuns,
         },
       });
-      toast.show(`Saved SSH options for ${host}`, { variant: "success" });
+      toast.show(`Saved options for ${host}`, { variant: "success" });
       setEditingHost(null);
       await onSaved();
     } catch (error) {
@@ -516,11 +575,8 @@ function SshDetail(props: {
         container: entry.container ?? null,
       });
       setTests((prev) => ({ ...prev, [entry.host]: result }));
-      if (result.ready) {
-        toast.show(result.summary, { variant: "success" });
-      } else {
-        toast.error(result.summary);
-      }
+      if (result.ready) toast.show(result.summary, { variant: "success" });
+      else toast.error(result.summary);
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -533,20 +589,34 @@ function SshDetail(props: {
     <View style={{ gap: 14 }}>
       <SectionCard
         theme={theme}
-        title="Add SSH compute host"
-        subtitle="Paste an SSH command or user@hostname (saved to OpenResearch compute hosts alongside ~/.ssh/config)."
+        title="Add compute host"
+        subtitle="Paste an ssh command or user@hostname. Hosts added here are available to both SSH and Slurm runs."
       >
-        <Field
-          label="SSH command or target"
-          placeholder="ssh user@gpu-server.example.com -p 2222 -i ~/.ssh/id_ed25519"
-          value={newCommand}
-          onChangeText={setNewCommand}
-          theme={theme}
-          disabled={adding}
-        />
-        <View style={{ flexDirection: "row", gap: 8 }}>
+        <View style={{ flexDirection: compact ? "column" : "row", gap: 8, alignItems: compact ? "stretch" : "center" }}>
+          <TextInput
+            value={newCommand}
+            onChangeText={setNewCommand}
+            placeholder="ssh user@gpu-server.example.com -p 2222 -i ~/.ssh/id_ed25519"
+            placeholderTextColor={theme.colors.foregroundMuted}
+            editable={!adding}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.border,
+              borderWidth: 1,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              minHeight: 36,
+              color: theme.colors.foreground,
+              fontSize: 13,
+            }}
+          />
           <Btn
-            label={adding ? "Adding..." : "Add host"}
+            label={adding ? "Adding…" : "Add host"}
             onPress={() => void handleAddHost()}
             disabled={adding || !newCommand.trim()}
             theme={theme}
@@ -559,18 +629,18 @@ function SshDetail(props: {
         <SectionCard
           theme={theme}
           title="Default SSH host"
-          subtitle="Used when an SSH run does not specify --host."
+          subtitle="Fallback host when an SSH run omits --host."
         >
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-            <Chip
-              label="None (pass per run)"
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <SelectPill
+              label="None"
               selected={!defaultHost}
               onPress={() => void handleSetDefaultHost(null)}
               disabled={busyHost !== null}
               theme={theme}
             />
             {hosts.map((entry) => (
-              <Chip
+              <SelectPill
                 key={entry.host}
                 label={entry.host}
                 selected={defaultHost === entry.host}
@@ -585,16 +655,24 @@ function SshDetail(props: {
 
       <SectionCard
         theme={theme}
-        title={`Available SSH hosts (${hosts.length})`}
-        subtitle="Includes hosts added above and concrete Host blocks from ~/.ssh/config."
+        title={`Hosts (${hosts.length})`}
+        subtitle="Saved compute hosts plus concrete entries discovered from ~/.ssh/config."
       >
         {hosts.length === 0 ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-            No SSH hosts found yet. Add one above or configure entries in ~/.ssh/config.
+            No SSH hosts configured yet. Paste a connection command above to get started.
           </Text>
         ) : (
-          <View style={{ gap: 10 }}>
-            {hosts.map((entry) => {
+          <View
+            style={{
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+              overflow: "hidden",
+            }}
+          >
+            {hosts.map((entry, index) => {
               const address = `${entry.user ? `${entry.user}@` : ""}${entry.hostname ?? entry.host}${entry.port ? `:${entry.port}` : ""}`;
               const liveTest = tests[entry.host];
               const lastReady = liveTest
@@ -609,12 +687,10 @@ function SshDetail(props: {
                 <View
                   key={entry.host}
                   style={{
-                    borderColor: theme.colors.border,
-                    borderWidth: 1,
-                    borderRadius: 10,
                     padding: 12,
                     gap: 8,
-                    backgroundColor: theme.colors.surface0,
+                    borderTopWidth: index === 0 ? 0 : 1,
+                    borderTopColor: theme.colors.border,
                   }}
                 >
                   <View
@@ -625,33 +701,31 @@ function SshDetail(props: {
                       gap: 8,
                     }}
                   >
-                    <View style={{ flexShrink: 1, gap: 2 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "700" }}>
                           {entry.host}
                         </Text>
-                        {entry.saved ? (
-                          <PillBadge label="Saved" tone="accent" theme={theme} />
-                        ) : (
-                          <PillBadge label="~/.ssh/config" tone="muted" theme={theme} />
-                        )}
+                        <SubtleTag label={entry.saved ? "Saved" : "~/.ssh/config"} theme={theme} />
                         {defaultHost === entry.host ? (
-                          <PillBadge label="Default" tone="success" theme={theme} />
+                          <StatusLabel label="Default" tone="accent" theme={theme} />
                         ) : null}
                       </View>
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{address}</Text>
+                      <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        {address}
+                      </Text>
                     </View>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       {lastReady === true ? (
-                        <PillBadge label="Ready" tone="success" theme={theme} />
+                        <StatusLabel label="Ready" tone="success" theme={theme} />
                       ) : lastReady === false ? (
-                        <PillBadge label="Failed" tone="danger" theme={theme} />
+                        <StatusLabel label="Failed" tone="danger" theme={theme} />
                       ) : (
-                        <PillBadge label="Not tested" tone="muted" theme={theme} />
+                        <StatusLabel label="Untested" tone="muted" theme={theme} />
                       )}
                       <Btn
                         compact
-                        label={isBusy ? "Testing..." : "Test"}
+                        label={isBusy ? "Testing…" : "Test"}
                         onPress={() => void handleTestHost(entry)}
                         disabled={isBusy}
                         theme={theme}
@@ -706,26 +780,27 @@ function SshDetail(props: {
                         gap: 10,
                       }}
                     >
-                      <Field
-                        label="Container image (optional)"
-                        placeholder="e.g. docker://pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime"
-                        value={editContainer}
-                        onChangeText={setEditContainer}
-                        theme={theme}
-                        disabled={isBusy}
-                      />
-                      <Field
-                        label="Remote root directory (optional)"
-                        hint="Leave empty for default ~/.orx."
-                        placeholder="~/.orx"
-                        value={editRemoteRoot}
-                        onChangeText={setEditRemoteRoot}
-                        theme={theme}
-                        disabled={isBusy}
-                      />
+                      <FieldPair compact={compact}>
+                        <Field
+                          label="Container image (optional)"
+                          placeholder="docker://pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime"
+                          value={editContainer}
+                          onChangeText={setEditContainer}
+                          theme={theme}
+                          disabled={isBusy}
+                        />
+                        <Field
+                          label="Remote root (optional)"
+                          placeholder="~/.orx"
+                          value={editRemoteRoot}
+                          onChangeText={setEditRemoteRoot}
+                          theme={theme}
+                          disabled={isBusy}
+                        />
+                      </FieldPair>
                       <ToggleRow
                         label="Keep every finished run directory"
-                        hint="When off, OpenResearch keeps the 3 newest run directories per project."
+                        hint="When off, keeps the 3 newest runs per project."
                         value={editKeepRuns}
                         onValueChange={setEditKeepRuns}
                         theme={theme}
@@ -734,7 +809,7 @@ function SshDetail(props: {
                       <View style={{ flexDirection: "row", gap: 8 }}>
                         <Btn
                           compact
-                          label={isBusy ? "Saving..." : "Save host options"}
+                          label={isBusy ? "Saving…" : "Save options"}
                           onPress={() => void handleSaveHostOptions(entry.host)}
                           disabled={isBusy}
                           theme={theme}
@@ -749,6 +824,36 @@ function SshDetail(props: {
           </View>
         )}
       </SectionCard>
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Configure Slurm cluster"
+        onPress={onJumpToSlurm}
+        style={({ pressed }) => [
+          {
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 14,
+            paddingVertical: 11,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            opacity: pressed ? 0.8 : 1,
+          },
+        ]}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+          <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+            Running jobs on an HPC cluster? Bind one of these hosts in Slurm settings.
+          </Text>
+        </View>
+        <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+          Slurm →
+        </Text>
+      </Pressable>
     </View>
   );
 }
@@ -760,10 +865,11 @@ function SshDetail(props: {
 function SlurmDetail(props: {
   detail: Record<string, unknown>;
   theme: Theme;
+  compact: boolean;
   onSaved(): Promise<void>;
   onJumpToSsh(): void;
 }) {
-  const { detail, theme, onSaved, onJumpToSsh } = props;
+  const { detail, theme, compact, onSaved, onJumpToSsh } = props;
   const configure = useRpc(configureComputeBackendRpc);
   const testBackend = useRpc(testComputeBackendRpc);
   const toast = useToast();
@@ -814,11 +920,8 @@ function SlurmDetail(props: {
     try {
       const result = await testBackend({ backend: "slurm", host: host.trim() });
       setTestResult(result);
-      if (result.ready) {
-        toast.show(result.summary, { variant: "success" });
-      } else {
-        toast.error(result.summary);
-      }
+      if (result.ready) toast.show(result.summary, { variant: "success" });
+      else toast.error(result.summary);
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -854,7 +957,7 @@ function SlurmDetail(props: {
             .filter(Boolean),
         },
       });
-      toast.show("Saved Slurm settings", { variant: "success" });
+      toast.show("Saved Slurm cluster defaults", { variant: "success" });
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -867,11 +970,14 @@ function SlurmDetail(props: {
     <View style={{ gap: 14 }}>
       <SectionCard
         theme={theme}
-        title="Login node"
-        subtitle="Select an SSH host for sbatch/squeue submission, then test to discover cluster partitions."
+        title="1. Login node"
+        subtitle="Pick a configured SSH login host, then test connectivity to discover partitions."
+        trailing={
+          <Btn compact label="+ Add SSH host" onPress={onJumpToSsh} theme={theme} />
+        }
       >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Chip
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <SelectPill
             label="Not set"
             selected={!host}
             onPress={() => {
@@ -881,7 +987,7 @@ function SlurmDetail(props: {
             theme={theme}
           />
           {hosts.map((entry) => (
-            <Chip
+            <SelectPill
               key={entry.host}
               label={entry.host}
               selected={host === entry.host}
@@ -893,39 +999,33 @@ function SlurmDetail(props: {
             />
           ))}
         </View>
-        <Field
-          label="Login host alias"
-          hint="Pick a chip above or enter an SSH alias. Need to add a new host first?"
-          placeholder="e.g. hpc3"
-          value={host}
-          onChangeText={(value) => {
-            setHost(value);
-            setTestResult(null);
-          }}
-          theme={theme}
-        />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Btn
-            label={testing ? "Testing cluster..." : "Test & discover partitions"}
-            onPress={() => void handleTest()}
-            disabled={!host.trim() || testing}
+        <View style={{ flexDirection: compact ? "column" : "row", gap: 8, alignItems: compact ? "stretch" : "flex-end" }}>
+          <Field
+            label="Login host alias"
+            placeholder="e.g. hpc3"
+            value={host}
+            onChangeText={(value) => {
+              setHost(value);
+              setTestResult(null);
+            }}
             theme={theme}
           />
           <Btn
-            label="Add / manage SSH hosts"
-            onPress={onJumpToSsh}
+            label={testing ? "Testing…" : "Test & discover partitions"}
+            onPress={() => void handleTest()}
+            disabled={!host.trim() || testing}
             theme={theme}
           />
         </View>
         <TestBanner result={testResult} theme={theme} />
         {testResult?.partitions && testResult.partitions.length > 0 ? (
           <View style={{ gap: 6 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              Discovered partitions (tap to select):
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              Discovered partitions (tap to select)
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {testResult.partitions.map((part) => (
-                <Chip
+                <SelectPill
                   key={part}
                   label={part}
                   selected={partition.trim() === part}
@@ -940,53 +1040,57 @@ function SlurmDetail(props: {
 
       <SectionCard
         theme={theme}
-        title="Cluster defaults"
-        subtitle="Default #SBATCH directives applied when a run does not override them."
+        title="2. Cluster defaults"
+        subtitle="Applied to every Slurm submission unless overridden on a run."
       >
-        <Field
-          label="Partition"
-          placeholder="Cluster default (e.g. debug, gpu)"
-          value={partition}
-          onChangeText={setPartition}
-          theme={theme}
-        />
-        <Field
-          label="Account"
-          placeholder="Cluster default"
-          value={account}
-          onChangeText={setAccount}
-          theme={theme}
-        />
-        <Field
-          label="QoS"
-          placeholder="Cluster default"
-          value={qos}
-          onChangeText={setQos}
-          theme={theme}
-        />
-        <Field
-          label="Time limit"
-          hint="Use formats like 20m, 4h, 1d."
-          placeholder="e.g. 20m, 4h"
-          value={timeLimit}
-          onChangeText={setTimeLimit}
-          theme={theme}
-        />
-        <Field
-          label="CPUs per job"
-          hint="Leave blank to use the partition default."
-          placeholder="e.g. 4"
-          value={cpusPerTask}
-          onChangeText={setCpusPerTask}
-          theme={theme}
-        />
-        <Field
-          label="Memory"
-          placeholder="e.g. 16G, 64G"
-          value={mem}
-          onChangeText={setMem}
-          theme={theme}
-        />
+        <FieldPair compact={compact}>
+          <Field
+            label="Partition"
+            placeholder="e.g. debug, gpu"
+            value={partition}
+            onChangeText={setPartition}
+            theme={theme}
+          />
+          <Field
+            label="Account"
+            placeholder="Cluster default"
+            value={account}
+            onChangeText={setAccount}
+            theme={theme}
+          />
+        </FieldPair>
+        <FieldPair compact={compact}>
+          <Field
+            label="QoS"
+            placeholder="Cluster default"
+            value={qos}
+            onChangeText={setQos}
+            theme={theme}
+          />
+          <Field
+            label="Time limit"
+            placeholder="e.g. 20m, 4h, 1d"
+            value={timeLimit}
+            onChangeText={setTimeLimit}
+            theme={theme}
+          />
+        </FieldPair>
+        <FieldPair compact={compact}>
+          <Field
+            label="CPUs per job"
+            placeholder="e.g. 4"
+            value={cpusPerTask}
+            onChangeText={setCpusPerTask}
+            theme={theme}
+          />
+          <Field
+            label="Memory"
+            placeholder="e.g. 16G, 64G"
+            value={mem}
+            onChangeText={setMem}
+            theme={theme}
+          />
+        </FieldPair>
         <Field
           label="Remote root directory (optional)"
           hint="Absolute remote dir for runs and source cache (default ~/.orx)."
@@ -997,30 +1101,32 @@ function SlurmDetail(props: {
         />
         <Field
           label="Extra #SBATCH options (one per line)"
-          hint="Options that OpenResearch sets itself (--output, --partition, etc.) are rejected."
+          hint="Directives managed above (--partition, --mem, --time, --output) cannot be duplicated here."
           placeholder="--constraint=h100"
           value={sbatchArgs}
           onChangeText={setSbatchArgs}
           theme={theme}
           multiline
         />
-        <ToggleRow
-          label="Request one task (--ntasks=1)"
-          hint="Turn off only if your cluster refuses #SBATCH --ntasks=1."
-          value={requestOneTask}
-          onValueChange={setRequestOneTask}
-          theme={theme}
-        />
-        <ToggleRow
-          label="Keep every finished remote run directory"
-          hint="When off, OpenResearch keeps the 3 newest runs per project."
-          value={keepRemoteRuns}
-          onValueChange={setKeepRemoteRuns}
-          theme={theme}
-        />
-        <View style={{ flexDirection: "row", gap: 8 }}>
+        <View style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, gap: 10 }}>
+          <ToggleRow
+            label="Request one task (--ntasks=1)"
+            hint="Disable only if your cluster rejects #SBATCH --ntasks=1."
+            value={requestOneTask}
+            onValueChange={setRequestOneTask}
+            theme={theme}
+          />
+          <ToggleRow
+            label="Keep every finished remote run directory"
+            hint="When off, keeps the 3 newest runs per project."
+            value={keepRemoteRuns}
+            onValueChange={setKeepRemoteRuns}
+            theme={theme}
+          />
+        </View>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", paddingTop: 4 }}>
           <Btn
-            label={saving ? "Saving..." : "Save Slurm settings"}
+            label={saving ? "Saving…" : "Save Slurm settings"}
             onPress={() => void handleSave()}
             disabled={saving}
             theme={theme}
@@ -1033,7 +1139,7 @@ function SlurmDetail(props: {
 }
 
 // ---------------------------------------------------------------------------
-// Ray / K8s / Cloud Token / Local details
+// Ray / K8s / Cloud Token / Local / OpenResearch details
 // ---------------------------------------------------------------------------
 
 function RayDetail(props: {
@@ -1059,7 +1165,7 @@ function RayDetail(props: {
     setSaving(true);
     try {
       await configure({ backend: "ray", config: { address: address.trim() } });
-      toast.show("Saved Ray address", { variant: "success" });
+      toast.show("Saved Ray endpoint", { variant: "success" });
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1071,10 +1177,7 @@ function RayDetail(props: {
   const handleTest = async () => {
     setTesting(true);
     try {
-      const result = await testBackend({
-        backend: "ray",
-        address: address.trim() || null,
-      });
+      const result = await testBackend({ backend: "ray", address: address.trim() || null });
       setTestResult(result);
       if (result.ready) toast.show(result.summary, { variant: "success" });
       else toast.error(result.summary);
@@ -1089,12 +1192,27 @@ function RayDetail(props: {
     <SectionCard
       theme={theme}
       title="Ray Jobs endpoint"
-      subtitle="Connect to a Ray cluster dashboard / Jobs API (leave empty to fall back to env or http://127.0.0.1:8265)."
+      subtitle="Leave empty to fall back to environment variables or http://127.0.0.1:8265."
     >
-      <KeyVal label="Resolved address" value={asString(detail.resolvedAddress) || "http://127.0.0.1:8265"} theme={theme} />
-      <KeyVal label="Source" value={asString(detail.source) || "default"} theme={theme} />
+      <View
+        style={{
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          paddingHorizontal: 12,
+          paddingVertical: 4,
+        }}
+      >
+        <KeyVal
+          label="Resolved URL"
+          value={asString(detail.resolvedAddress) || "http://127.0.0.1:8265"}
+          theme={theme}
+        />
+        <KeyVal label="Source" value={asString(detail.source) || "default"} theme={theme} />
+      </View>
       <Field
-        label="Jobs URL"
+        label="Jobs / Dashboard URL"
         placeholder="http://127.0.0.1:8265"
         value={address}
         onChangeText={setAddress}
@@ -1102,14 +1220,14 @@ function RayDetail(props: {
       />
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         <Btn
-          label={saving ? "Saving..." : "Save"}
+          label={saving ? "Saving…" : "Save"}
           onPress={() => void handleSave()}
           disabled={saving}
           theme={theme}
           tone="primary"
         />
         <Btn
-          label={testing ? "Testing..." : "Test connection"}
+          label={testing ? "Testing…" : "Test connection"}
           onPress={() => void handleTest()}
           disabled={testing}
           theme={theme}
@@ -1123,9 +1241,10 @@ function RayDetail(props: {
 function K8sDetail(props: {
   detail: Record<string, unknown>;
   theme: Theme;
+  compact: boolean;
   onSaved(): Promise<void>;
 }) {
-  const { detail, theme, onSaved } = props;
+  const { detail, theme, compact, onSaved } = props;
   const configure = useRpc(configureComputeBackendRpc);
   const toast = useToast();
 
@@ -1161,21 +1280,21 @@ function K8sDetail(props: {
   return (
     <SectionCard
       theme={theme}
-      title="Kubernetes cluster"
+      title="Cluster & namespace"
       subtitle="Select a kubectl context and namespace for Job submission."
     >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        <PillBadge
-          label={preflight.reachable === true ? "Reachable" : "Not reachable"}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
+        <StatusLabel
+          label={preflight.reachable === true ? "Reachable" : "Unreachable"}
           tone={preflight.reachable === true ? "success" : "danger"}
           theme={theme}
         />
-        <PillBadge
+        <StatusLabel
           label={preflight.canCreateJobs === true ? "Can create Jobs" : "No Job create"}
           tone={preflight.canCreateJobs === true ? "success" : "warning"}
           theme={theme}
         />
-        <PillBadge
+        <StatusLabel
           label={preflight.canPatchJobs === true ? "Can patch Jobs" : "No Job patch"}
           tone={preflight.canPatchJobs === true ? "success" : "warning"}
           theme={theme}
@@ -1188,18 +1307,18 @@ function K8sDetail(props: {
       ) : null}
       {contexts.length > 0 ? (
         <View style={{ gap: 6 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
             Detected kubeconfig contexts
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <Chip
+            <SelectPill
               label="(kubectl default)"
               selected={!context}
               onPress={() => setContext("")}
               theme={theme}
             />
             {contexts.map((ctx) => (
-              <Chip
+              <SelectPill
                 key={ctx}
                 label={ctx}
                 selected={context === ctx}
@@ -1210,23 +1329,25 @@ function K8sDetail(props: {
           </View>
         </View>
       ) : null}
-      <Field
-        label="Context"
-        placeholder="(kubectl default)"
-        value={context}
-        onChangeText={setContext}
-        theme={theme}
-      />
-      <Field
-        label="Namespace"
-        placeholder="default"
-        value={namespace}
-        onChangeText={setNamespace}
-        theme={theme}
-      />
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      <FieldPair compact={compact}>
+        <Field
+          label="Context"
+          placeholder="(kubectl default)"
+          value={context}
+          onChangeText={setContext}
+          theme={theme}
+        />
+        <Field
+          label="Namespace"
+          placeholder="default"
+          value={namespace}
+          onChangeText={setNamespace}
+          theme={theme}
+        />
+      </FieldPair>
+      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
         <Btn
-          label={saving ? "Saving..." : "Save Kubernetes settings"}
+          label={saving ? "Saving…" : "Save Kubernetes settings"}
           onPress={() => void handleSave()}
           disabled={saving}
           theme={theme}
@@ -1241,9 +1362,10 @@ function TokenBackendDetail(props: {
   backend: "hf" | "modal" | "tinker" | "vercel";
   detail: Record<string, unknown>;
   theme: Theme;
+  compact: boolean;
   onSaved(): Promise<void>;
 }) {
-  const { backend, detail, theme, onSaved } = props;
+  const { backend, detail, theme, compact, onSaved } = props;
   const configure = useRpc(configureComputeBackendRpc);
   const toast = useToast();
 
@@ -1295,37 +1417,52 @@ function TokenBackendDetail(props: {
       <SectionCard
         theme={theme}
         title="Modal credentials"
-        subtitle="Provide your Modal Token ID and Token Secret to run serverless GPU jobs."
+        subtitle="Provide your Modal Token ID and Token Secret."
+        trailing={
+          <StatusLabel
+            label={detail.tokenConfigured === true ? "Configured" : "Not set"}
+            tone={detail.tokenConfigured === true ? "success" : "muted"}
+            theme={theme}
+          />
+        }
       >
-        <KeyVal
-          label="Status"
-          value={detail.tokenConfigured === true ? "Configured" : "Not configured"}
-          theme={theme}
-        />
         {asNullableString(detail.maskedTokenId) ? (
-          <KeyVal label="Token ID" value={asString(detail.maskedTokenId)} theme={theme} />
+          <View
+            style={{
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+              paddingHorizontal: 12,
+              paddingVertical: 4,
+            }}
+          >
+            <KeyVal label="Token ID" value={asString(detail.maskedTokenId)} theme={theme} />
+            {asNullableString(detail.tokenSource) ? (
+              <KeyVal label="Source" value={asString(detail.tokenSource)} theme={theme} />
+            ) : null}
+          </View>
         ) : null}
-        {asNullableString(detail.tokenSource) ? (
-          <KeyVal label="Source" value={asString(detail.tokenSource)} theme={theme} />
-        ) : null}
-        <Field
-          label="Modal Token ID"
-          placeholder="ak-..."
-          value={tokenId}
-          onChangeText={setTokenId}
-          theme={theme}
-        />
-        <Field
-          label="Modal Token Secret"
-          placeholder="as-..."
-          value={tokenSecret}
-          onChangeText={setTokenSecret}
-          theme={theme}
-          secureTextEntry
-        />
-        <View style={{ flexDirection: "row", gap: 8 }}>
+        <FieldPair compact={compact}>
+          <Field
+            label="Token ID"
+            placeholder="ak-..."
+            value={tokenId}
+            onChangeText={setTokenId}
+            theme={theme}
+          />
+          <Field
+            label="Token Secret"
+            placeholder="as-..."
+            value={tokenSecret}
+            onChangeText={setTokenSecret}
+            theme={theme}
+            secureTextEntry
+          />
+        </FieldPair>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <Btn
-            label={saving ? "Saving..." : "Save Modal token"}
+            label={saving ? "Saving…" : "Save Modal token"}
             onPress={() => void handleSave()}
             disabled={saving || !tokenId.trim() || !tokenSecret.trim()}
             theme={theme}
@@ -1341,19 +1478,15 @@ function TokenBackendDetail(props: {
       <SectionCard
         theme={theme}
         title="Vercel credentials"
-        subtitle="Configure a Vercel access token, team ID, and project ID."
+        subtitle="Provide an access token, team ID, and project ID."
+        trailing={
+          <StatusLabel
+            label={detail.configured === true ? "Configured" : "Not set"}
+            tone={detail.configured === true ? "success" : "muted"}
+            theme={theme}
+          />
+        }
       >
-        <KeyVal
-          label="Status"
-          value={detail.configured === true ? "Configured" : "Not configured"}
-          theme={theme}
-        />
-        {asNullableString(detail.maskedToken) ? (
-          <KeyVal label="Token" value={asString(detail.maskedToken)} theme={theme} />
-        ) : null}
-        {asNullableString(detail.projectId) ? (
-          <KeyVal label="Project ID" value={asString(detail.projectId)} theme={theme} />
-        ) : null}
         {asNullableString(detail.error) ? (
           <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
             {asString(detail.error)}
@@ -1367,23 +1500,25 @@ function TokenBackendDetail(props: {
           theme={theme}
           secureTextEntry
         />
-        <Field
-          label="Team ID"
-          placeholder="team_..."
-          value={teamId}
-          onChangeText={setTeamId}
-          theme={theme}
-        />
-        <Field
-          label="Project ID"
-          placeholder="prj_..."
-          value={projectId}
-          onChangeText={setProjectId}
-          theme={theme}
-        />
-        <View style={{ flexDirection: "row", gap: 8 }}>
+        <FieldPair compact={compact}>
+          <Field
+            label="Team ID"
+            placeholder="team_..."
+            value={teamId}
+            onChangeText={setTeamId}
+            theme={theme}
+          />
+          <Field
+            label="Project ID"
+            placeholder="prj_..."
+            value={projectId}
+            onChangeText={setProjectId}
+            theme={theme}
+          />
+        </FieldPair>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
           <Btn
-            label={saving ? "Saving..." : "Save Vercel settings"}
+            label={saving ? "Saving…" : "Save Vercel settings"}
             onPress={() => void handleSave()}
             disabled={saving || !teamId.trim() || !projectId.trim()}
             theme={theme}
@@ -1404,23 +1539,36 @@ function TokenBackendDetail(props: {
       title={isHf ? "Hugging Face token" : "Tinker API key"}
       subtitle={
         isHf
-          ? "Token must have write access for Jobs and source bucket staging."
-          : "Enter your Tinker API key to validate and save it for runs."
+          ? "Requires write access for Jobs and source bucket staging."
+          : "Validated against Tinker before saving."
       }
-    >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        <PillBadge
-          label={`Status: ${status}`}
+      trailing={
+        <StatusLabel
+          label={status === "valid" ? "Valid" : status === "missing" ? "Not set" : status}
           tone={status === "valid" ? "success" : status === "missing" ? "muted" : "danger"}
           theme={theme}
         />
-        {isHf && asNullableString(detail.username) ? (
-          <PillBadge label={`@${asString(detail.username)}`} tone="accent" theme={theme} />
-        ) : null}
-      </View>
-      {masked ? <KeyVal label="Saved credential" value={masked} theme={theme} /> : null}
-      {isHf && asNullableString(detail.source) ? (
-        <KeyVal label="Source" value={asString(detail.source)} theme={theme} />
+      }
+    >
+      {masked || (isHf && asNullableString(detail.username)) ? (
+        <View
+          style={{
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+            paddingHorizontal: 12,
+            paddingVertical: 4,
+          }}
+        >
+          {isHf && asNullableString(detail.username) ? (
+            <KeyVal label="Account" value={`@${asString(detail.username)}`} theme={theme} />
+          ) : null}
+          {masked ? <KeyVal label="Credential" value={masked} theme={theme} /> : null}
+          {isHf && asNullableString(detail.source) ? (
+            <KeyVal label="Source" value={asString(detail.source)} theme={theme} />
+          ) : null}
+        </View>
       ) : null}
       {asNullableString(detail.validationError) ? (
         <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
@@ -1440,9 +1588,9 @@ function TokenBackendDetail(props: {
         theme={theme}
         secureTextEntry
       />
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
         <Btn
-          label={saving ? "Validating & saving..." : "Save & verify"}
+          label={saving ? "Verifying…" : "Save & verify"}
           onPress={() => void handleSave()}
           disabled={saving || !token.trim()}
           theme={theme}
@@ -1463,37 +1611,48 @@ function LocalDetail(props: { detail: Record<string, unknown>; theme: Theme }) {
   return (
     <SectionCard
       theme={theme}
-      title="Local machine hardware"
-      subtitle="Detected automatically by OpenResearch on this host."
+      title="Detected hardware"
+      subtitle="Probed locally on this host."
     >
-      <KeyVal label="Hostname" value={asString(detail.hostname) || "unknown"} theme={theme} />
-      <KeyVal
-        label="Platform"
-        value={`${asString(detail.os) || "unknown"} / ${asString(detail.arch) || "unknown"}`}
-        theme={theme}
-      />
-      <KeyVal label="Chip / CPU" value={asString(detail.chip) || "unknown"} theme={theme} />
-      <KeyVal
-        label="CPU cores"
-        value={typeof detail.cpuCount === "number" ? String(detail.cpuCount) : "unknown"}
-        theme={theme}
-      />
-      <KeyVal label="Memory" value={memGb} theme={theme} />
-      <KeyVal
-        label="GPUs"
-        value={
-          gpus.length === 0
-            ? "None detected"
-            : gpus
-                .map((gpu) =>
-                  typeof gpu === "string"
-                    ? gpu
-                    : asString(asRecord(gpu).name) || JSON.stringify(gpu),
-                )
-                .join(", ")
-        }
-        theme={theme}
-      />
+      <View
+        style={{
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface0,
+          paddingHorizontal: 12,
+          paddingVertical: 4,
+        }}
+      >
+        <KeyVal label="Hostname" value={asString(detail.hostname) || "unknown"} theme={theme} />
+        <KeyVal
+          label="Platform"
+          value={`${asString(detail.os) || "unknown"} / ${asString(detail.arch) || "unknown"}`}
+          theme={theme}
+        />
+        <KeyVal label="Chip / CPU" value={asString(detail.chip) || "unknown"} theme={theme} />
+        <KeyVal
+          label="CPU cores"
+          value={typeof detail.cpuCount === "number" ? String(detail.cpuCount) : "unknown"}
+          theme={theme}
+        />
+        <KeyVal label="Memory" value={memGb} theme={theme} />
+        <KeyVal
+          label="GPUs"
+          value={
+            gpus.length === 0
+              ? "None detected"
+              : gpus
+                  .map((gpu) =>
+                    typeof gpu === "string"
+                      ? gpu
+                      : asString(asRecord(gpu).name) || JSON.stringify(gpu),
+                  )
+                  .join(", ")
+          }
+          theme={theme}
+        />
+      </View>
     </SectionCard>
   );
 }
@@ -1518,7 +1677,7 @@ function OpenResearchDetail(props: {
     setAddingKey(true);
     try {
       await configure({ backend: "openresearch", config: { action: "addSshKey" } });
-      toast.show("Registered local SSH key with OpenResearch", { variant: "success" });
+      toast.show("Registered local SSH key", { variant: "success" });
       await onSaved();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -1530,39 +1689,44 @@ function OpenResearchDetail(props: {
   return (
     <SectionCard
       theme={theme}
-      title="OpenResearch Cloud"
+      title="Account & SSH key"
       subtitle="Ephemeral cloud GPU instances billed to your OpenResearch organization."
-    >
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-        <PillBadge
-          label={loggedIn ? "Signed in" : "Not signed in"}
+      trailing={
+        <StatusLabel
+          label={loggedIn ? "Signed in" : "Signed out"}
           tone={loggedIn ? "success" : "muted"}
           theme={theme}
         />
-        {loggedIn ? (
-          <PillBadge
-            label={`SSH key: ${sshKeyStatus}`}
-            tone={sshKeyStatus === "matched" ? "success" : "warning"}
-            theme={theme}
-          />
-        ) : null}
-      </View>
+      }
+    >
       {!loggedIn ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-          Run `orx login` in a terminal on this host to authenticate with OpenResearch Cloud, then refresh.
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          Run `orx login` in a terminal on this host to sign in, then refresh this page.
         </Text>
       ) : (
         <>
-          {asNullableString(detail.apiUrl) ? (
-            <KeyVal label="API URL" value={asString(detail.apiUrl)} theme={theme} />
-          ) : null}
-          {orgs.length > 0 ? (
-            <KeyVal label="Organizations" value={orgs.join(", ")} theme={theme} />
-          ) : null}
+          <View
+            style={{
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface0,
+              paddingHorizontal: 12,
+              paddingVertical: 4,
+            }}
+          >
+            {asNullableString(detail.apiUrl) ? (
+              <KeyVal label="API URL" value={asString(detail.apiUrl)} theme={theme} />
+            ) : null}
+            {orgs.length > 0 ? (
+              <KeyVal label="Organizations" value={orgs.join(", ")} theme={theme} />
+            ) : null}
+            <KeyVal label="SSH key" value={sshKeyStatus} theme={theme} />
+          </View>
           {sshKeyStatus === "no_local_match" || sshKeyStatus === "none_registered" ? (
-            <View style={{ flexDirection: "row", gap: 8 }}>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
               <Btn
-                label={addingKey ? "Registering..." : "Register local SSH key"}
+                label={addingKey ? "Registering…" : "Register local SSH key"}
                 onPress={() => void handleAddKey()}
                 disabled={addingKey}
                 theme={theme}
@@ -1628,39 +1792,75 @@ export function ComputeTargetDetail(props: ComputeTargetDetailProps) {
   const meta = TARGET_META[backend];
 
   return (
-    <View style={{ gap: 16 }}>
-      <View style={{ gap: 8 }}>
+    <View style={{ width: "100%", maxWidth: 820, alignSelf: "center", gap: 16 }}>
+      <View style={{ gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <Btn label="← Back to Compute" onPress={onBack} theme={theme} compact />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {isDefault ? (
-              <PillBadge label="Default" tone="success" theme={theme} />
-            ) : (
-              <Btn
-                compact
-                label={settingDefault ? "Updating..." : "Set as default"}
-                onPress={() => onSetDefault(backend)}
-                disabled={settingDefault}
-                theme={theme}
-                tone="primary"
-              />
-            )}
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Back to Compute"
+            onPress={onBack}
+            style={({ pressed }) => [
+              {
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingVertical: 5,
+                paddingHorizontal: 9,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+          >
+            <Icon name="ArrowLeft" size={13} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              Compute
+            </Text>
+          </Pressable>
+          {isDefault ? (
+            <StatusLabel label="Default target" tone="accent" theme={theme} />
+          ) : (
+            <Btn
+              compact
+              label={settingDefault ? "Updating…" : "Set as default"}
+              onPress={() => onSetDefault(backend)}
+              disabled={settingDefault}
+              theme={theme}
+            />
+          )}
         </View>
-        <View style={{ gap: 2 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>
-            {meta.label}
-          </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-            {meta.description}
-          </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+          <View
+            style={{
+              width: 38,
+              height: 38,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Icon name={meta.icon} size={18} color={theme.colors.foreground} />
+          </View>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 19, fontWeight: "700" }}>
+              {meta.label}
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {meta.description}
+            </Text>
+          </View>
         </View>
       </View>
 
       {query.isLoading && !query.data ? (
         <Loading />
       ) : query.isError ? (
-        <SectionCard theme={theme} title="Could not load backend settings">
+        <SectionCard theme={theme} title="Could not load settings">
           <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
             {errorMessage(query.error)}
           </Text>
@@ -1675,18 +1875,25 @@ export function ComputeTargetDetail(props: ComputeTargetDetailProps) {
             theme={theme}
             compact={compact}
             onSaved={handleSaved}
+            onJumpToSlurm={() => onSelectTarget("slurm")}
           />
         ) : backend === "slurm" ? (
           <SlurmDetail
             detail={query.data.detail}
             theme={theme}
+            compact={compact}
             onSaved={handleSaved}
             onJumpToSsh={() => onSelectTarget("ssh")}
           />
         ) : backend === "ray" ? (
           <RayDetail detail={query.data.detail} theme={theme} onSaved={handleSaved} />
         ) : backend === "k8s" ? (
-          <K8sDetail detail={query.data.detail} theme={theme} onSaved={handleSaved} />
+          <K8sDetail
+            detail={query.data.detail}
+            theme={theme}
+            compact={compact}
+            onSaved={handleSaved}
+          />
         ) : backend === "local" ? (
           <LocalDetail detail={query.data.detail} theme={theme} />
         ) : backend === "openresearch" ? (
@@ -1696,6 +1903,7 @@ export function ComputeTargetDetail(props: ComputeTargetDetailProps) {
             backend={backend}
             detail={query.data.detail}
             theme={theme}
+            compact={compact}
             onSaved={handleSaved}
           />
         )
