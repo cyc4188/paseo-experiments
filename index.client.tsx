@@ -15,6 +15,7 @@ import {
   bootstrapRpc,
   cancelRunRpc,
   experimentRunAttachmentSource,
+  setProjectModeRpc,
 } from "./shared/contracts";
 import {
   RUN_TIMELINE_KIND,
@@ -75,8 +76,8 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "exp",
-      description: "Manage experiments and active runs",
-      argumentHint: "[open|status|cancel <runId>|compute]",
+      description: "Manage experiments, project mode, and active runs",
+      argumentHint: "[open|status|on|off|auto|cancel <runId>|compute]",
       context: "agent",
       onSubmit: async ({ args, agent, openPanel, openScreen, rpc }) => {
         const trimmed = args.trim();
@@ -84,6 +85,18 @@ export default function contribute(client: PluginClientContext) {
 
         if (verb === "compute") {
           openScreen({ screenId: "compute" });
+          return;
+        }
+
+        if (verb === "on" || verb === "off" || verb === "auto" || verb === "enable" || verb === "disable") {
+          const mode =
+            verb === "enable" ? "on" : verb === "disable" ? "off" : (verb as "on" | "off" | "auto");
+          try {
+            await rpc(setProjectModeRpc, { projectRoot: agent.cwd, mode });
+          } catch {
+            // The panel surfaces the project mode state.
+          }
+          openPanel("experiments");
           return;
         }
 

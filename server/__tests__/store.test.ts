@@ -544,3 +544,21 @@ test('agent and workspace summaries and fuzzy run search', (t) => {
   assert.equal(store.searchRuns('python', 1).length, 1);
   assert.equal(store.searchRuns('nothing-matches').length, 0);
 });
+
+test('project experiment_mode defaults to auto, persists updates, and migrates legacy DBs', (t) => {
+  const store = memoryStore(t);
+  assert.equal(store.getProjectMode('/repo/dev'), 'auto');
+  assert.equal(store.hasExperimentsForProject('/repo/dev'), false);
+
+  const savedOn = store.setProjectMode('/repo/dev', 'on');
+  assert.equal(savedOn.experimentMode, 'on');
+  assert.equal(store.getProjectMode('/repo/dev'), 'on');
+
+  const upserted = store.upsertProject('/repo/dev', 'orx_proj_dev');
+  assert.equal(upserted.experimentMode, 'on', 'upsertProject preserves experiment_mode');
+  assert.equal(upserted.orxProjectId, 'orx_proj_dev');
+
+  const savedOff = store.setProjectMode('/repo/dev', 'off');
+  assert.equal(savedOff.experimentMode, 'off');
+  assert.equal(savedOff.orxProjectId, 'orx_proj_dev', 'setProjectMode preserves orx_project_id');
+});

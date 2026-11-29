@@ -129,6 +129,24 @@ export type RunRecord = z.infer<typeof RunRecordSchema>;
 export const ExperimentScopeSchema = z.enum(["agent", "workspace", "project"]);
 export type ExperimentScope = z.infer<typeof ExperimentScopeSchema>;
 
+export const ProjectExperimentModeSchema = z.enum(["auto", "on", "off"]);
+export type ProjectExperimentMode = z.infer<typeof ProjectExperimentModeSchema>;
+
+export const ProjectModeInfoSchema = z.object({
+  projectRoot: z.string(),
+  mode: ProjectExperimentModeSchema,
+  active: z.boolean(),
+  reason: z.enum([
+    "enabled_by_project",
+    "disabled_by_project",
+    "has_experiments",
+    "linked_orx_project",
+    "has_orx_marker",
+    "no_experiment_signals",
+  ]),
+});
+export type ProjectModeInfo = z.infer<typeof ProjectModeInfoSchema>;
+
 export const OutboxStatusSchema = z.enum(["pending", "sent", "retired", "failed"]);
 export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
 

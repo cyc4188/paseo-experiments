@@ -12,6 +12,7 @@ import type {
   MetricPoint,
   OutboxNoticeKind,
   OutboxStatus,
+  ProjectExperimentMode,
   RunContact,
   RunPhase,
   RunRecord,
@@ -71,6 +72,7 @@ export function resolveDefaultDbPath(): string {
 export interface ProjectRow {
   project_root: string;
   orx_project_id: string | null;
+  experiment_mode: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -78,6 +80,7 @@ export interface ProjectRow {
 export interface ProjectRecord {
   projectRoot: string;
   orxProjectId: string | null;
+  experimentMode: ProjectExperimentMode;
   createdAt: number;
   updatedAt: number;
 }
@@ -291,6 +294,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (
   project_root TEXT PRIMARY KEY,
   orx_project_id TEXT UNIQUE,
+  experiment_mode TEXT NOT NULL DEFAULT 'auto',
   created_at INTEGER,
   updated_at INTEGER
 );
@@ -392,10 +396,15 @@ CREATE INDEX IF NOT EXISTS idx_outbox_agent_status ON outbox(agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_state_workspace ON agent_state(workspace_id);
 `;
 
+function normalizeProjectMode(value: unknown): ProjectExperimentMode {
+  return value === 'on' || value === 'off' ? value : 'auto';
+}
+
 function mapProject(row: ProjectRow): ProjectRecord {
   return {
     projectRoot: row.project_root,
     orxProjectId: row.orx_project_id,
+    experimentMode: normalizeProjectMode(row.experiment_mode),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -512,6 +521,18 @@ export class ExperimentStore {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    this.migrateSchema();
+  }
+
+  private migrateSchema(): void {
+    const columns = this.db
+      .prepare('PRAGMA table_info(projects)')
+      .all() as unknown as Array<{ name: string }>;
+    if (!columns.some((col) => col.name === 'experiment_mode')) {
+      this.db.exec(
+        "ALTER TABLE projects ADD COLUMN experiment_mode TEXT NOT NULL DEFAULT 'auto';",
+      );
+    }
   }
 
   close(): void {
@@ -564,6 +585,31 @@ export class ExperimentStore {
       .prepare('SELECT * FROM projects WHERE orx_project_id = ?')
       .get(orxProjectId) as unknown as ProjectRow | undefined;
     return row ? mapProject(row) : null;
+  }
+
+  getProjectMode(projectRoot: string): ProjectExperimentMode {
+    return this.getProjectByRoot(projectRoot)?.experimentMode ?? 'auto';
+  }
+
+  setProjectMode(projectRoot: string, mode: ProjectExperimentMode): ProjectRecord {
+    const ts = now();
+    this.db
+      .prepare(
+        `INSERT INTO projects (project_root, orx_project_id, experiment_mode, created_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?)
+         ON CONFLICT(project_root) DO UPDATE SET
+           experiment_mode = excluded.experiment_mode,
+           updated_at = excluded.updated_at`,
+      )
+      .run(projectRoot, mode, ts, ts);
+    return this.getProjectByRoot(projectRoot)!;
+  }
+
+  hasExperimentsForProject(projectRoot: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS found FROM experiments WHERE project_root = ? LIMIT 1')
+      .get(projectRoot) as unknown as { found?: number } | undefined;
+    return row?.found === 1;
   }
 
   // ---------------------------------------------------------------------------

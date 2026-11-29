@@ -35,8 +35,10 @@ import {
   launchRunRpc,
   listExperimentsRpc,
   logStreamSubscription,
+  projectModeRpc,
   readLogsRpc,
   runsEventsSubscription,
+  setProjectModeRpc,
 } from "../shared/contracts";
 import type {
   ExperimentRecord,
@@ -44,6 +46,7 @@ import type {
   FlagChoice,
   FlagSummary,
   MetricPoint,
+  ProjectExperimentMode,
   RunContact,
   RunPhase,
   RunRecord,
@@ -90,6 +93,12 @@ const SCOPE_OPTIONS: ReadonlyArray<{ value: ExperimentScope; label: string }> = 
   { value: "agent", label: "Agent" },
   { value: "workspace", label: "Workspace" },
   { value: "project", label: "Project" },
+];
+
+const PROJECT_MODE_OPTIONS: ReadonlyArray<{ value: ProjectExperimentMode; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "on", label: "On" },
+  { value: "off", label: "Off" },
 ];
 
 function errorMessage(error: unknown): string {
@@ -1701,6 +1710,37 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
   const cancelRun = useRpc(cancelRunRpc);
   const chooseFlag = useRpc(chooseFlagRpc);
   const bootstrap = useRpc(bootstrapRpc);
+  const getProjectMode = useRpc(projectModeRpc);
+  const updateProjectMode = useRpc(setProjectModeRpc);
+
+  const projectModeQuery = useQuery({
+    queryKey: [...QUERY_ROOT, "projectMode", projectRoot],
+    queryFn: () => getProjectMode({ projectRoot: projectRoot! }),
+    enabled: Boolean(projectRoot),
+  });
+  const [savingMode, setSavingMode] = useState(false);
+
+  const handleSetProjectMode = useCallback(
+    async (mode: ProjectExperimentMode) => {
+      if (!projectRoot || savingMode) return;
+      setSavingMode(true);
+      try {
+        const next = await updateProjectMode({ projectRoot, mode });
+        queryClient.setQueryData([...QUERY_ROOT, "projectMode", projectRoot], next);
+        toast.show(
+          next.active
+            ? `Experiments ${mode.toUpperCase()} (active for new agent sessions)`
+            : `Experiments ${mode.toUpperCase()} (quiet for everyday dev)`,
+          { variant: "success" },
+        );
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        setSavingMode(false);
+      }
+    },
+    [projectRoot, queryClient, savingMode, toast, updateProjectMode],
+  );
 
   const queryInput = useMemo(
     () => ({
@@ -2003,7 +2043,28 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               No experiments in this scope.
             </Text>
-            <Chip label="+ New Experiment" onPress={() => setCreateOpen(true)} theme={theme} />
+            {projectModeQuery.data && !projectModeQuery.data.active ? (
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  textAlign: "center",
+                  maxWidth: 260,
+                }}
+              >
+                Agent exp_* tools stay quiet in everyday dev repos until enabled or an experiment is created.
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
+              <Chip label="+ New Experiment" onPress={() => setCreateOpen(true)} theme={theme} />
+              {projectModeQuery.data && !projectModeQuery.data.active ? (
+                <Chip
+                  label={savingMode ? "Enabling..." : "Enable Agent Tools"}
+                  onPress={() => void handleSetProjectMode("on")}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
           </View>
         ) : (
           <View style={{ gap: 2 }}>
@@ -2148,6 +2209,57 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
             </Pressable>
           </View>
         </View>
+        {projectRoot && projectModeQuery.data ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              Project mode:
+            </Text>
+            {PROJECT_MODE_OPTIONS.map((option) => {
+              const selected = projectModeQuery.data.mode === option.value;
+              return (
+                <Pressable
+                  key={option.value}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Project experiment mode ${option.label}`}
+                  disabled={savingMode}
+                  onPress={() => void handleSetProjectMode(option.value)}
+                  style={({ pressed }) => [
+                    {
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: selected ? theme.colors.accent : theme.colors.surface0,
+                      opacity: savingMode ? 0.5 : pressed ? 0.72 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: selected ? theme.colors.accentForeground : theme.colors.foreground,
+                      fontSize: 11,
+                      fontWeight: selected ? "700" : "500",
+                    }}
+                  >
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            <Text
+              style={{
+                color: projectModeQuery.data.active
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted,
+                fontSize: 11,
+                fontWeight: "600",
+              }}
+            >
+              {projectModeQuery.data.active ? "· exp_* active" : "· quiet (dev mode)"}
+            </Text>
+          </View>
+        ) : null}
 
         <View
           style={{

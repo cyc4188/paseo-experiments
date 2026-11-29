@@ -12,7 +12,10 @@
   - 直接复用本地 `orx up --headless` 作为唯一生产执行引擎：通过 descriptor 发现 + `GET /api/v2/hello` HMAC 校验 + `Bearer` 认证对接 `/api/v2/runs`、`/api/v2/events`（SSE）、日志分页与 Flag 决策接口，并通过 `/api/settings/*` 与 `/api/compute/*` 复用 `orx` 全部 10 类算力后端的配置、SSH 主机增删与 preflight 探测（`orx-host`、SSH 复用通道、Auth Breaker、内容寻址 `source.tar` 远端同步与 `orx_run` 监控）。
   - 保留轻量抽象接口 `RunBackend`（`server/backend.ts`）仅用于**隔离 `orx` HTTP/CLI 协议变更**以及在单元测试中注入内存 `FakeBackend`，**不规划也不另写替代 `orx` 的自定义 runtime**。
 - **控制面与跨端体验（由本插件负责）**：
-  1. `server.addHook("agent.open.before")`（过滤 `purpose === "interactive"`）注入 `defineAgentTool` 结构化实验工具（`exp_create` / `exp_run` / `exp_status` / `exp_logs` / `exp_cancel` / `exp_flag` / `exp_wake`）与 `appendSystemPrompt` 工作流提示（对共享型 OpenCode 服务跳过自定义 `env` 注入以确保兼容）；
+  1. **三层隔离与渐进式激活（兼顾日常工程开发与科研实验）**：
+     - **项目级模式 `experiment_mode`（`auto / on / off`，默认 `auto`）**：持久化于 SQLite `projects` 表。纯日常开发项目在 `auto` 下无实验信号时**零注入**（不注入 `exp_*` 工具、不消耗 System Prompt token）；一旦该项目已有实验记录、已关联 `orx` 项目、存在 `.orx/` 标记或用户在面板/`/exp` 启用，即自动激活；用户也可随时手动切为 `on` 或 `off`。
+     - **L0 动态分流 Prompt**：仅对已激活项目的交互式 Agent 通过 `server.addHook("agent.open.before")` 注入 `exp_*` 工具与极简分流规则（清晰区分“单元测试/typecheck/lint/短 smoke check 走普通 shell” vs “训练/微调/benchmark 评测/消融/GPU/Slurm/长任务走 `exp_create` + `exp_run`”），并附带一行当前已配置的 `orx` 默认算力摘要（对共享型 OpenCode 服务跳过自定义 `env` 注入以确保兼容）。
+     - **L1 按需实验指南工具（`exp_guide`）**：0 常驻上下文成本，不污染仓库 `.claude/skills/`；仅在 Agent 需要接入 `::orx::` / `orx_run.py` 指标上报、规划多轮实验树或排查 Slurm/SSH 算力问题时按需调用 `exp_guide(topic)` 加载。
   2. 插件私有 SQLite（Node 内置 `node:sqlite`，WAL 模式，落盘至 `~/.paseo/plugin-data/paseo-experiments/state.db`）持久化 `Project(project_root) ↔ Workspace ↔ Experiment ↔ Run ↔ Agent` 多对多归属关系与 Transactional Outbox，并在远程提交慢于 SSE 时按 `orx_run_id` 事务合并；
   3. Git 工作区桥接（`server/snapshot.ts`）：多 worktree 统一归并到主仓库 `project_root`，不套第二层 worktree；提交前生成不可变 `refs/exp/<slug>` + `<sha256>.tar`，并将未检出的 `orx/*` 分支引用同步至当前工作区快照，保证 `orx` 远端执行与 Paseo 工作区提交完全一致；
   4. 实时投影与可靠唤醒（`server/outbox.ts`）：监听 SSE 状态变化通过 `paseo.agents.ref(agentId).timeline.append(...)` 原地刷新对话时间线实验卡片；终态与异常 Flag 通过 Outbox 忙闲门控（监听 `agent.turn.before` / `agent.turn.after` / `agent.archive.after` / `agent.close.after`）在 Agent 空闲时合并投递、绝不打断正在进行的 turn；
@@ -110,3 +113,4 @@ paseo-experiments/
 2. **算力配置入口决策**：直接参考 OpenResearch 的 Compute 页面，在插件 `Compute` Screen 中代理 `orx` 的 `/api/settings/*` 与 `/api/compute/*` 接口，支持界面内直接添加/删除/测试 SSH 主机、配置 Slurm 参数与自动发现分区、配置 Ray/K8s/云凭据与切换默认后端，保持与 `orx` CLI 配置完全同步。
 3. **工具注入方式决策**：采用 Paseo `defineAgentTool` 直接注入结构化 `exp_*` 工具与系统提示词，由插件服务端统一处理快照、分支同步、归属记录与 Outbox 订阅。
 4. **多 Worktree 与 Agent 归属模型决策**：以主仓库 `project_root` 聚合多个 Paseo worktree；通过 `experiments.created_by_agent_id`、`runs.launched_by_agent_id` 与 `run_subscriptions` 并集语义支撑 `Agent / Workspace / Project` 三档视图切换。
+5. **日常开发与实验分流决策**：按项目维度维护 `experiment_mode`（`auto / on / off`），纯开发项目默认静默零注入；已激活项目采用“L0 极简分流规则 + 动态算力摘要 + L1 按需 `exp_guide` 工具”的分层策略，既保证实验任务自动走 `orx`，又不干扰日常编码/单测且不往用户仓库写入 skill 文件。

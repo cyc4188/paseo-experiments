@@ -20,11 +20,13 @@ import {
   listExperimentsRpc,
   logStreamSubscription,
   manageSshHostRpc,
+  projectModeRpc,
   readLogsRpc,
   retryHostRpc,
   runsEventsSubscription,
   searchRunsRpc,
   setComputeDefaultRpc,
+  setProjectModeRpc,
   testComputeBackendRpc,
   workspaceSummaryRpc,
 } from "./shared/contracts";
@@ -39,7 +41,6 @@ import { ExperimentsService } from "./server/service.ts";
 import { ExperimentStore, resolveDefaultDbPath } from "./server/store.ts";
 import {
   createExperimentTools,
-  EXPERIMENT_SYSTEM_PROMPT,
 } from "./server/tools.ts";
 
 export default function contribute(server: PluginServerContext): PluginCleanup {
@@ -118,6 +119,16 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(workspaceSummaryRpc, (input, context) => {
     outbox.attachPaseo(context.paseo);
     return store.getWorkspaceSummary(input.workspaceId, input.projectRoot);
+  });
+
+  server.handle(projectModeRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.resolveProjectExperimentActivation(input.projectRoot);
+  });
+
+  server.handle(setProjectModeRpc, (input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.setProjectMode(input.projectRoot, input.mode);
   });
 
   server.handle(computeStatusRpc, (input, context) => {
@@ -228,6 +239,11 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       if (request.purpose !== "interactive" || !getSettings().injectAgentTools) {
         return;
       }
+      const activation = await service.resolveProjectExperimentActivation(request.cwd);
+      if (!activation.active) {
+        return;
+      }
+      const systemPrompt = await service.buildAgentSystemPrompt();
       const env =
         request.provider === "opencode"
           ? request.env
@@ -243,7 +259,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
         tools: [...request.tools, ...agentTools],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
-          EXPERIMENT_SYSTEM_PROMPT,
+          systemPrompt,
         ],
       };
     }),

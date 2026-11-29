@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -110,6 +110,7 @@ class FakeBackend implements RunBackend {
   readonly snapshots = new Map<string, BackendRunSnapshot>();
   readonly logs = new Map<string, string>();
   readonly subscriptions = new Set<Subscription>();
+  getComputeOverview?: RunBackend["getComputeOverview"];
   createCount = 0;
   runCount = 0;
   disposed = false;
@@ -725,4 +726,70 @@ test("launchRun merges cleanly when SSE inserts the run before submitRun resolve
     updatedAt: stored.updatedAt + 1_000,
   });
   await waitFor(() => harness.paseo.sends("agent_a").length === 1, "merged-run wakeup");
+});
+
+test("project experiment mode separates everyday dev repos from active experiment projects", async (t) => {
+  const harness = createHarness(t);
+
+  // Fresh dev repo with no experiments or .orx marker stays quiet under auto mode.
+  const initial = await harness.service.resolveProjectExperimentActivation(harness.repo);
+  assert.equal(initial.mode, "auto");
+  assert.equal(initial.active, false);
+  assert.equal(initial.reason, "no_experiment_signals");
+
+  // Explicit .orx marker activates auto mode.
+  mkdirSync(path.join(harness.repo, ".orx"), { recursive: true });
+  const withMarker = await harness.service.resolveProjectExperimentActivation(harness.repo);
+  assert.equal(withMarker.active, true);
+  assert.equal(withMarker.reason, "has_orx_marker");
+  rmSync(path.join(harness.repo, ".orx"), { recursive: true, force: true });
+
+  // Explicit On activates even without experiments; Off overrides everything.
+  const enabled = await harness.service.setProjectMode(harness.repo, "on");
+  assert.equal(enabled.mode, "on");
+  assert.equal(enabled.active, true);
+  assert.equal(enabled.reason, "enabled_by_project");
+
+  await harness.runTool(
+    "exp_create",
+    { title: "Baseline", runCommand: "python train.py" },
+    "agent_a",
+  );
+  const autoAfterExp = await harness.service.setProjectMode(harness.repo, "auto");
+  assert.equal(autoAfterExp.active, true);
+  assert.equal(autoAfterExp.reason, "has_experiments");
+
+  const disabled = await harness.service.setProjectMode(harness.repo, "off");
+  assert.equal(disabled.active, false);
+  assert.equal(disabled.reason, "disabled_by_project");
+});
+
+test("buildAgentSystemPrompt includes dynamic compute summary and exp_guide serves L1 guides", async (t) => {
+  const harness = createHarness(t);
+  harness.backend.getComputeOverview = async () => ({
+    defaultBackend: "slurm",
+    defaultFlavor: null,
+    configuredDefaultBackend: "slurm",
+    configuredDefaultFlavor: null,
+    targets: [
+      { id: "local", configured: true, summary: "This machine", enabled: true },
+      { id: "slurm", configured: true, summary: "Login node hpc3 / partition debug", enabled: true },
+    ],
+    localHardware: null,
+  });
+
+  const prompt = await harness.service.buildAgentSystemPrompt();
+  assert.match(prompt, /Normal shell:/);
+  assert.match(prompt, /exp_create \+ exp_run:/);
+  assert.match(prompt, /default=slurm \(Login node hpc3 \/ partition debug\)/);
+  assert.match(prompt, /ready backends: local, slurm/);
+
+  const metricsGuide = await harness.runTool("exp_guide", { topic: "metrics" }, "agent_a");
+  assert.equal(metricsGuide.isError, undefined);
+  assert.match(metricsGuide.text ?? "", /::orx::/);
+  assert.match(metricsGuide.text ?? "", /orx_run\.py/);
+
+  const treeGuide = await harness.runTool("exp_guide", { topic: "tree" }, "agent_a");
+  assert.equal(treeGuide.isError, undefined);
+  assert.match(treeGuide.text ?? "", /parentExperimentId/);
 });

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginAttachmentSearchPayload } from "@getpaseo/plugin";
@@ -13,9 +15,12 @@ import type {
   ExperimentRecord,
   ExperimentScope,
   FlagChoice,
+  ProjectExperimentMode,
+  ProjectModeInfo,
   RunRecord,
 } from "../shared/types";
 import { RUN_TIMELINE_KIND, isTerminalPhase } from "../shared/types.ts";
+import { EXPERIMENT_SYSTEM_PROMPT } from "./tools.ts";
 import type {
   BackendEvent,
   BackendHealth,
@@ -774,6 +779,70 @@ export class ExperimentsService {
 
   async retryHost(alias: string): Promise<ComputeHost> {
     return this.backend.retryComputeHost(alias);
+  }
+
+  async resolveProjectExperimentActivation(cwd: string): Promise<ProjectModeInfo> {
+    const projectRoot = await resolveGitProjectRoot(cwd);
+    const project = this.store.getProjectByRoot(projectRoot);
+    const mode: ProjectExperimentMode = project?.experimentMode ?? "auto";
+
+    if (mode === "on") {
+      return { projectRoot, mode, active: true, reason: "enabled_by_project" };
+    }
+    if (mode === "off") {
+      return { projectRoot, mode, active: false, reason: "disabled_by_project" };
+    }
+    if (this.store.hasExperimentsForProject(projectRoot)) {
+      return { projectRoot, mode, active: true, reason: "has_experiments" };
+    }
+    if (project?.orxProjectId) {
+      return { projectRoot, mode, active: true, reason: "linked_orx_project" };
+    }
+    if (existsSync(path.join(projectRoot, ".orx"))) {
+      return { projectRoot, mode, active: true, reason: "has_orx_marker" };
+    }
+    return { projectRoot, mode, active: false, reason: "no_experiment_signals" };
+  }
+
+  async setProjectMode(cwd: string, mode: ProjectExperimentMode): Promise<ProjectModeInfo> {
+    const projectRoot = await resolveGitProjectRoot(cwd);
+    this.store.setProjectMode(projectRoot, mode);
+    return this.resolveProjectExperimentActivation(projectRoot);
+  }
+
+  async buildAgentSystemPrompt(): Promise<string> {
+    const computeLine = await this.describeConfiguredComputeLine();
+    if (!computeLine) return EXPERIMENT_SYSTEM_PROMPT;
+    return `${EXPERIMENT_SYSTEM_PROMPT}\n\n${computeLine}`;
+  }
+
+  private async describeConfiguredComputeLine(): Promise<string | null> {
+    const settings = this.getSettings();
+    if (this.backend.getComputeOverview) {
+      try {
+        const overview = await Promise.race([
+          this.backend.getComputeOverview(),
+          new Promise<null>((resolve) => {
+            const timer = setTimeout(() => resolve(null), 1_500);
+            (timer as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (overview) {
+          const defaultTarget = overview.targets.find((t) => t.id === overview.defaultBackend);
+          const readyIds = overview.targets.filter((t) => t.configured).map((t) => t.id);
+          const defaultSummary = defaultTarget?.summary ? ` (${defaultTarget.summary})` : "";
+          const readyPart = readyIds.length > 0 ? `; ready backends: ${readyIds.join(", ")}` : "";
+          return `Configured compute: default=${overview.defaultBackend}${defaultSummary}${readyPart}.`;
+        }
+      } catch {
+        // Best-effort: never delay or fail interactive agent launch if orx is offline.
+      }
+    }
+    const hostSuffix =
+      settings.defaultBackend === "slurm" && settings.defaultSlurmHost.trim()
+        ? ` (host=${settings.defaultSlurmHost.trim()})`
+        : "";
+    return `Configured compute: default=${settings.defaultBackend}${hostSuffix}.`;
   }
 
   async getComputeOverview(): Promise<ComputeOverview> {

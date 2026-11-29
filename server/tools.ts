@@ -11,12 +11,49 @@ import { isTerminalPhase } from "../shared/types.ts";
 import { resolveGitProjectRoot } from "./snapshot.ts";
 import type { ExperimentsService } from "./service";
 
-export const EXPERIMENT_SYSTEM_PROMPT = `Experiments are available through the exp_* tools.
+export const EXPERIMENT_SYSTEM_PROMPT = `Experiments are enabled for this project through the exp_* tools (backed by OpenResearch / orx).
 
-- Use exp_create to register an experiment node for the current project, then exp_run to launch it on local, Slurm, or SSH compute.
-- exp_run is asynchronous: it returns immediately with a run ID and renders a live card in this conversation. Do NOT poll; continue other work. When the run finishes or raises a flag, you are woken automatically with a summary.
-- Use exp_status to inspect the experiment tree and run states, exp_logs to read output, exp_flag to keep/stop/ask on an anomalous flag, and exp_cancel to stop a running job.
-- Use exp_wake to subscribe this agent to a run launched by another agent so you are also woken when it finishes.`;
+When to use normal shell vs exp_* tools:
+- Normal shell: unit tests, typecheck, lint, formatting, quick (<30s) syntax/smoke checks, and everyday git/code edits.
+- exp_create + exp_run: model training, fine-tuning, full benchmark evaluation, hyperparameter sweeps/ablations, and any GPU, Slurm, SSH, or long-running (>1m) job. Do NOT run these blocking in shell or hand-write sbatch scripts.
+
+Workflow rules:
+- Commit code changes before calling exp_run so the immutable snapshot and experiment branch capture your exact code.
+- exp_run is asynchronous: it returns immediately with a run ID and renders a live card in this conversation. Do NOT poll or sleep; end your turn or continue unrelated work. You will be woken automatically when the run finishes or raises a flag.
+- Use exp_status to inspect the experiment tree, exp_logs to read output, exp_flag to resolve anomalous flags, exp_cancel to stop a run, and exp_wake to subscribe to another agent's run.
+- Call exp_guide(topic="metrics"|"tree"|"compute") on demand when you need live metric reporting (::orx:: / orx_run.py), multi-round experiment tree conventions, or Slurm/SSH compute guidance.`;
+
+export const EXPERIMENT_GUIDES: Record<"metrics" | "tree" | "compute", string> = {
+  metrics: `# Live Progress & Metric Reporting (::orx:: protocol)
+
+Print single-line JSON markers prefixed with \`::orx:: \` to stdout so OpenResearch and Paseo timeline cards / comparison tables automatically display live stages, progress bars, and scalar metrics:
+
+\`\`\`text
+::orx:: {"phase":"download","step":3,"of":9,"unit":"shards"}
+::orx:: {"phase":"train","step":120,"of":500,"t":42.5,"m":{"loss":2.31,"val_loss":2.48}}
+::orx:: {"row":"tasks","m":{"task":"arc_easy","accuracy":0.62}}
+\`\`\`
+
+Rules:
+- Keys inside \`"m"\` must be finite numbers (skip NaN/Inf or flush immediately on divergence; avoid booleans/lists/slashes in metric names).
+- In distributed / multi-GPU jobs, emit \`::orx::\` lines only on rank 0 (\`SLURM_PROCID == "0"\` or \`RANK == "0"\`).
+- Alternatively, vendor OpenResearch's stdlib-only helper via \`orx skill compute/assets/orx_run.py > orx_run.py\` and call \`run = orx_run.progress(total=500, unit="steps", phase="train"); run.step(step, loss=loss, val_loss=val_loss)\`.`,
+
+  tree: `# Experiment Tree Conventions
+
+1. **Freeze answered nodes**: Once a run answers a baseline or hypothesis (even with a disappointing result), treat that experiment node as frozen. To test a new idea, create a child experiment with \`exp_create(..., parentExperimentId="<parentId>")\`.
+2. **Repair provisional nodes in place**: If a run failed due to a typo, missing import, or infra error without answering the hypothesis, fix the code, commit, and re-run on the same experiment node.
+3. **Vary committed code/config, not ad-hoc shell commands**: Keep the run command stable across sibling/child experiments and encode hyperparameter changes in committed code/config files so every run is cleanly reproducible from its git commit + immutable tar snapshot.
+4. **Grow downward onto winners**: Fan out a small round of variants under a parent, evaluate results via \`exp_logs\`, then branch the next round beneath the best child rather than piling dozens of flat children on the root.`,
+
+  compute: `# Compute & Slurm / SSH Guidance
+
+- Omit \`backend\` in \`exp_run\` to use the project/machine default compute target, or explicitly specify \`backend: "local" | "slurm" | "ssh" | "ray" | "k8s" | "hf" | "modal" | "tinker"\`.
+- For Slurm runs, you can pass \`host\`, \`partition\`, \`flavor\` (e.g. \`"gpu"\`), \`cpus\`, \`mem\` (e.g. \`"16G"\`), \`qos\`, and \`timeout\` (duration format like \`"20m"\`, \`"4h"\`, \`"1d"\` — NOT \`HH:MM:SS\`).
+- Commit all code changes before \`exp_run\`: the plugin snapshots your current worktree \`HEAD\` and automatically aligns the experiment's \`orx/*\` branch ref before submitting to remote compute.
+- If a host enters \`needs_auth\` or \`backoff\`, direct the user to Paseo's **Compute** screen to test/retry the host or add SSH/Slurm configuration.
+- Never sleep or poll in a loop after \`exp_run\`; stop your turn and let Paseo's Outbox wake you automatically on completion or anomaly flags.`,
+};
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -331,8 +368,33 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       }),
   });
 
-  // The six required tools plus the explicit exp_wake subscription helper.
-  return [expCreate, expRun, expStatus, expLogs, expCancel, expFlag, expWake];
+  const expGuide = defineAgentTool({
+    name: "exp_guide",
+    title: "Read experiment workflow guide",
+    description:
+      "Load concise on-demand guidance for experiment metrics reporting (::orx:: / orx_run.py), multi-round experiment tree conventions, or Slurm/SSH compute tips.",
+    input: z.object({
+      topic: z.enum(["metrics", "tree", "compute", "all"]),
+    }),
+    execute: (input) =>
+      guarded(async () => {
+        const text =
+          input.topic === "all"
+            ? [
+                EXPERIMENT_GUIDES.metrics,
+                EXPERIMENT_GUIDES.tree,
+                EXPERIMENT_GUIDES.compute,
+              ].join("\n\n---\n\n")
+            : EXPERIMENT_GUIDES[input.topic];
+        return {
+          text,
+          structuredContent: { topic: input.topic },
+        };
+      }),
+  });
+
+  // The six core tools plus exp_wake and on-demand exp_guide.
+  return [expCreate, expRun, expStatus, expLogs, expCancel, expFlag, expWake, expGuide];
 }
 
 /** Convenience for tests: index tools by their public name. */

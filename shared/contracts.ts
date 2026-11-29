@@ -14,6 +14,8 @@ import {
   ExperimentRecordSchema,
   ExperimentScopeSchema,
   FlagChoiceSchema,
+  ProjectExperimentModeSchema,
+  ProjectModeInfoSchema,
   RunContactSchema,
   RunPhaseSchema,
   RunRecordSchema,
@@ -164,6 +166,23 @@ export const workspaceSummaryRpc = defineRpc({
   output: z.object({
     counts: ActiveCountsSchema,
   }),
+});
+
+export const projectModeRpc = defineRpc({
+  name: "experiments.project_mode",
+  input: z.object({
+    projectRoot: z.string().min(1),
+  }),
+  output: ProjectModeInfoSchema,
+});
+
+export const setProjectModeRpc = defineRpc({
+  name: "experiments.set_project_mode",
+  input: z.object({
+    projectRoot: z.string().min(1),
+    mode: ProjectExperimentModeSchema,
+  }),
+  output: ProjectModeInfoSchema,
 });
 
 export const computeStatusRpc = defineRpc({
