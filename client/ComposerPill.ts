@@ -33,7 +33,7 @@ export function registerComposerPills(client: PluginClientContext): () => void {
       const summary = await client.rpc(agentSummaryRpc, { agentId });
       if (disposed || revisions.get(agentId) !== revision) return;
       const counts = summary.counts;
-      if (counts.total > 0) {
+      if (counts.running > 0 || counts.flagged > 0) {
         const label = formatActiveCounts(counts);
         pill.registration.update({ title: label, label, visible: true });
       } else {
@@ -91,13 +91,10 @@ export function registerComposerPills(client: PluginClientContext): () => void {
     refreshAll();
   };
 
-  const runsHandle = client.subscribe(runsEventsSubscription, {}, (event) => {
+  const runsHandle = client.subscribe(runsEventsSubscription, {}, () => {
     if (disposed) return;
-    const agentId = event.run?.launchedByAgentId;
-    if (agentId && pills.has(agentId)) {
-      void refreshAgent(agentId);
-      return;
-    }
+    // A run may be subscribed by several agents via exp_wake, not only its
+    // launcher, so refresh every known pill instead of short-circuiting.
     refreshAll();
   });
 

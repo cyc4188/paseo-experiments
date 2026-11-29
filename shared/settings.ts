@@ -4,8 +4,6 @@ import { z } from "zod";
 export const ExperimentsSettingsSchema = z.object({
   orxBinaryPath: z.string().default(""),
   orxDataDir: z.string().default(""),
-  defaultBackend: z.enum(["local", "slurm", "ssh"]).default("local"),
-  defaultSlurmHost: z.string().default(""),
   autoWakeup: z.boolean().default(true),
   injectAgentTools: z.boolean().default(true),
 });

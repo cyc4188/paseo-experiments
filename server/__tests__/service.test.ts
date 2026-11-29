@@ -41,8 +41,6 @@ function settings(overrides: Partial<ExperimentsSettings> = {}): ExperimentsSett
   return {
     orxBinaryPath: "",
     orxDataDir: "",
-    defaultBackend: "local",
-    defaultSlurmHost: "",
     autoWakeup: true,
     injectAgentTools: true,
     ...overrides,
@@ -110,6 +108,8 @@ class FakeBackend implements RunBackend {
   readonly snapshots = new Map<string, BackendRunSnapshot>();
   readonly logs = new Map<string, string>();
   readonly subscriptions = new Set<Subscription>();
+  readonly submitInputs: SubmitRunBackendInput[] = [];
+  defaultBackendKind = "local";
   getComputeOverview?: RunBackend["getComputeOverview"];
   createCount = 0;
   runCount = 0;
@@ -141,12 +141,14 @@ class FakeBackend implements RunBackend {
 
   async submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot> {
     this.runCount += 1;
+    this.submitInputs.push(input);
+    const resolvedBackend = input.backend ?? this.defaultBackendKind;
     const value = snapshot({
       orxRunId: `orx_run_${this.runCount}`,
       orxExperimentId: input.orxExperimentId,
       orxProjectId: input.orxProjectId,
-      backendKind: input.backend,
-      backendLabel: input.backend === "slurm" ? "Slurm" : "Local",
+      backendKind: resolvedBackend,
+      backendLabel: resolvedBackend === "slurm" ? "Slurm" : "Local",
       host: input.host ?? null,
       command: input.command ?? "python train.py",
     });
@@ -448,6 +450,67 @@ async function createAndLaunch(
   const run = (launched.structuredContent as { run: { id: string; orxRunId: string } }).run;
   return { experimentId: experiment.id, runId: run.id, orxRunId: run.orxRunId };
 }
+
+test("launchRun omits backend so OpenResearch resolves project/machine default", async (t) => {
+  const harness = createHarness(t);
+  harness.backend.defaultBackendKind = "slurm";
+  let overviewCalls = 0;
+  harness.backend.getComputeOverview = async () => {
+    overviewCalls += 1;
+    throw new Error("should not be queried during launchRun");
+  };
+
+  const created = await harness.runTool(
+    "exp_create",
+    { title: "Delegated compute", runCommand: "python train.py" },
+    "agent_a",
+  );
+  assert.equal(created.isError, undefined, created.text);
+  const experimentId = (created.structuredContent as { experiment: { id: string } }).experiment.id;
+
+  const launched = await harness.runTool("exp_run", { experimentId }, "agent_a");
+  assert.equal(launched.isError, undefined, launched.text);
+  const run = (launched.structuredContent as { run: { id: string } }).run;
+
+  const submitted = harness.backend.submitInputs.at(-1);
+  assert.equal(submitted?.backend, undefined);
+  assert.equal(submitted?.flavor, undefined);
+  assert.equal(overviewCalls, 0);
+  assert.equal(harness.store.getRun(run.id)?.backendKind, "slurm");
+});
+
+test("launchRun forwards an explicit backend without rewriting it", async (t) => {
+  const harness = createHarness(t);
+  harness.backend.defaultBackendKind = "local";
+
+  const created = await harness.runTool(
+    "exp_create",
+    { title: "Explicit compute", runCommand: "python train.py" },
+    "agent_a",
+  );
+  assert.equal(created.isError, undefined, created.text);
+  const experimentId = (created.structuredContent as { experiment: { id: string } }).experiment.id;
+
+  const launched = await harness.runTool(
+    "exp_run",
+    { experimentId, backend: "slurm", flavor: "a100" },
+    "agent_a",
+  );
+  assert.equal(launched.isError, undefined, launched.text);
+  const run = (launched.structuredContent as { run: { id: string } }).run;
+
+  const submitted = harness.backend.submitInputs.at(-1);
+  assert.equal(submitted?.backend, "slurm");
+  assert.equal(submitted?.flavor, "a100");
+  assert.equal(harness.store.getRun(run.id)?.backendKind, "slurm");
+});
+
+test("buildAgentSystemPrompt degrades when compute overview is unavailable", async (t) => {
+  const harness = createHarness(t);
+  const prompt = await harness.service.buildAgentSystemPrompt();
+  assert.match(prompt, /Normal shell:/);
+  assert.doesNotMatch(prompt, /Configured compute:/);
+});
 
 test("closed loop: create, launch, live card refresh while busy, then wake on completion", async (t) => {
   const harness = createHarness(t);

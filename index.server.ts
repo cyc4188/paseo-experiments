@@ -58,7 +58,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   const getSettings = (): ExperimentsSettings => settings;
 
   const store = new ExperimentStore(resolveDefaultDbPath());
-  const backend = new OrxBackend(settings);
+  const backend = new OrxBackend(getSettings);
   const outbox = new OutboxDispatcher({ store, getSettings });
   const service = new ExperimentsService({
     store,

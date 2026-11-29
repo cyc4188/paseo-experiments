@@ -19,6 +19,7 @@ When to use normal shell vs exp_* tools:
 
 Workflow rules:
 - Commit code changes before calling exp_run so the immutable snapshot and experiment branch capture your exact code.
+- Omit \`backend\` in exp_run to use the configured default compute target. Switch backends only when the user explicitly names one; NEVER silently fall back to \`backend="local"\` or local shell when remote compute fails or is unreachable.
 - exp_run is asynchronous: it returns immediately with a run ID and renders a live card in this conversation. Do NOT poll or sleep; end your turn or continue unrelated work. You will be woken automatically when the run finishes or raises a flag.
 - Use exp_status to inspect the experiment tree, exp_logs to read output, exp_flag to resolve anomalous flags, exp_cancel to stop a run, and exp_wake to subscribe to another agent's run.
 - Call exp_guide(topic="metrics"|"tree"|"compute") on demand when you need live metric reporting (::orx:: / orx_run.py), multi-round experiment tree conventions, or Slurm/SSH compute guidance.`;
@@ -48,7 +49,8 @@ Rules:
 
   compute: `# Compute & Slurm / SSH Guidance
 
-- Omit \`backend\` in \`exp_run\` to use the project/machine default compute target, or explicitly specify \`backend: "local" | "slurm" | "ssh" | "ray" | "k8s" | "hf" | "modal" | "tinker"\`.
+- Omit \`backend\` in \`exp_run\` so OpenResearch resolves the project/machine default compute target. Use another backend (\`"local" | "slurm" | "ssh" | "ray" | "k8s" | "hf" | "modal" | "tinker"\`) only when the user explicitly names one.
+- Never silently fall back to \`backend: "local"\` or local shell when a remote backend (Slurm/SSH/Cloud) fails, is unreachable, or needs auth; surface the error and let the user decide.
 - For Slurm runs, you can pass \`host\`, \`partition\`, \`flavor\` (e.g. \`"gpu"\`), \`cpus\`, \`mem\` (e.g. \`"16G"\`), \`qos\`, and \`timeout\` (duration format like \`"20m"\`, \`"4h"\`, \`"1d"\` — NOT \`HH:MM:SS\`).
 - Commit all code changes before \`exp_run\`: the plugin snapshots your current worktree \`HEAD\` and automatically aligns the experiment's \`orx/*\` branch ref before submitting to remote compute.
 - If a host enters \`needs_auth\` or \`backoff\`, direct the user to Paseo's **Compute** screen to test/retry the host or add SSH/Slurm configuration.

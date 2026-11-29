@@ -22,8 +22,6 @@ function settings(overrides: Partial<ExperimentsSettings> = {}): ExperimentsSett
   return {
     orxBinaryPath: '',
     orxDataDir: '',
-    defaultBackend: 'local',
-    defaultSlurmHost: '',
     autoWakeup: true,
     injectAgentTools: true,
     ...overrides,

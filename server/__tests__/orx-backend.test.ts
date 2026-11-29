@@ -12,6 +12,8 @@ import { OrxBackend, computeHelloProof, mapOrxRunToSnapshot, parseSseChunk, reso
 // @ts-ignore Node's native TypeScript runner requires the explicit .ts extension.
 import type { ServerDescriptor } from "../orx-backend.ts";
 // @ts-ignore Node's native TypeScript runner requires the explicit .ts extension.
+import type { ExperimentsSettings } from "../../shared/settings.ts";
+// @ts-ignore Node's native TypeScript runner requires the explicit .ts extension.
 import { captureImmutableSnapshot, resolveGitProjectRoot, safeSnapshotSlug, syncOrxExperimentBranch } from "../snapshot.ts";
 
 interface RecordedRequest {
@@ -352,6 +354,20 @@ test("OrxBackend talks to the v2 API with bearer auth and snake_case run args", 
       timeout: "1h",
     });
 
+    // Omitting `backend` leaves the field out of POST /api/v2/runs so OpenResearch
+    // applies its own project -> machine -> local default and fails closed.
+    await backend.submitRun({
+      orxProjectId: "proj-1",
+      orxExperimentId: "exp-1",
+      projectRoot: "/tmp/project",
+    });
+    const defaultSubmitRequest = server.requests
+      .filter((request) => request.method === "POST" && request.url.pathname === "/api/v2/runs")
+      .at(-1);
+    const defaultBody = JSON.parse(defaultSubmitRequest?.body ?? "{}") as Record<string, unknown>;
+    assert.equal("backend" in defaultBody, false);
+    assert.equal(defaultBody.exp_id, "exp-1");
+
     const cancelled = await backend.cancelRun("run-1", "because");
     assert.equal(cancelled.phase, "cancelled");
     const cancelRequest = server.requests.find(
@@ -652,6 +668,110 @@ test("syncOrxExperimentBranch updates unchecked-out orx/* branches and protects 
       secondSha,
     );
   } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test("OrxBackend re-reads getSettings and invalidates binary/data caches", async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-orx-settings-"));
+  try {
+    const binA = path.join(temporary, "orx-a");
+    const binB = path.join(temporary, "orx-b");
+    await fs.writeFile(binA, "#!/bin/sh\n", { mode: 0o755 });
+    await fs.writeFile(binB, "#!/bin/sh\n", { mode: 0o755 });
+    const dataA = path.join(temporary, "data-a");
+    const dataB = path.join(temporary, "data-b");
+    await fs.mkdir(dataA);
+    await fs.mkdir(dataB);
+
+    let current: Partial<ExperimentsSettings> = {
+      orxBinaryPath: binA,
+      orxDataDir: dataA,
+    };
+    const backend = new OrxBackend(() => current, {
+      baseUrl: "http://127.0.0.1:1",
+      token: "test-token",
+    });
+
+    assert.equal(await backend.findOrxBinary(), await fs.realpath(binA));
+    assert.equal(await backend.findDataDir(), path.resolve(dataA));
+
+    // Changing only the binary must invalidate the binary/version caches but keep dataDir.
+    current = { orxBinaryPath: binB, orxDataDir: dataA };
+    assert.equal(await backend.findOrxBinary(), await fs.realpath(binB));
+    assert.equal(await backend.findDataDir(), path.resolve(dataA));
+
+    // Changing only dataDir must invalidate the dataDir cache and re-resolve it.
+    current = { orxBinaryPath: binB, orxDataDir: dataB };
+    assert.equal(await backend.findDataDir(), path.resolve(dataB));
+    assert.equal(await backend.findOrxBinary(), await fs.realpath(binB));
+  } finally {
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test("OrxBackend.ensureReady starts the new data dir instead of trusting a stale endpoint", async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-orx-rediscover-"));
+  const serverA = await mockServer((request, response) => {
+    const nonce = request.url.searchParams.get("nonce") ?? "";
+    json(response, {
+      instance: "instance-a",
+      proto: 2,
+      version: "test",
+      proof: computeHelloProof("token-a", "instance-a", nonce),
+    });
+  });
+  const dataA = path.join(temporary, "data-a");
+  const dataB = path.join(temporary, "data-b");
+  await fs.mkdir(dataA);
+  await fs.mkdir(dataB);
+
+  const descriptorA = resolveServerDescriptorPath(dataA);
+  await fs.mkdir(path.dirname(descriptorA), { recursive: true });
+  await fs.writeFile(
+    descriptorA,
+    JSON.stringify({
+      instance: "instance-a",
+      pid: process.pid,
+      starttime: 0,
+      port: Number(new URL(serverA.url).port),
+      version: "test",
+      proto: 2,
+      token: "token-a",
+    }),
+  );
+
+  const marker = path.join(temporary, "started.txt");
+  const fakeBinary = path.join(temporary, "orx");
+  await fs.writeFile(
+    fakeBinary,
+    `#!/bin/sh\nif [ "$1" = "up" ]; then\n  touch '${marker}'\nfi\n`,
+    { mode: 0o755 },
+  );
+
+  let current: Partial<ExperimentsSettings> = {
+    orxBinaryPath: fakeBinary,
+    orxDataDir: dataA,
+  };
+  const backend = new OrxBackend(() => current, {
+    discoveryTimeoutMs: 1_000,
+    discoveryPollMs: 10,
+  });
+
+  try {
+    // Discover the live server registered under dataDir A.
+    const first = await backend.ensureReady();
+    assert.equal(first.serverRunning, true);
+    assert.equal(existsSync(marker), false, "no detached start for the live data dir");
+
+    // Switching dataDir must drop the cached endpoint before the early return in
+    // ensureReady, so the empty data dir B triggers a fresh detached start.
+    current = { orxBinaryPath: fakeBinary, orxDataDir: dataB };
+    await assert.rejects(backend.ensureReady(), /Timed out waiting/);
+    assert.equal(existsSync(marker), true, "new data dir attempted a detached start");
+  } finally {
+    await serverA.close();
+    await fs.rm(descriptorA, { force: true });
     await fs.rm(temporary, { recursive: true, force: true });
   }
 });

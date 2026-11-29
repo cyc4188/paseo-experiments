@@ -32,8 +32,6 @@ import type { ExperimentsSettings } from "../shared/settings";
 const DEFAULT_SETTINGS: ExperimentsSettings = {
   orxBinaryPath: "",
   orxDataDir: "",
-  defaultBackend: "local",
-  defaultSlurmHost: "",
   autoWakeup: true,
   injectAgentTools: true,
 };
@@ -612,21 +610,26 @@ export interface OrxBackendOptions {
 const MAX_LOG_PAGE = 1024 * 1024;
 
 export class OrxBackend implements RunBackend {
-  private readonly settings: ExperimentsSettings;
+  private readonly getSettings: () => Partial<ExperimentsSettings>;
   private readonly options: OrxBackendOptions;
   private readonly fetchImpl: typeof fetch;
   private endpoint: ServerEndpoint | null;
   private binaryPath: string | null | undefined;
   private dataDir: string | undefined;
   private version: string | null | undefined;
+  private lastOrxBinaryPath: string;
+  private lastOrxDataDir: string;
   private disposed = false;
   private readonly subscriptionControllers = new Set<AbortController>();
 
   constructor(
-    settings: Partial<ExperimentsSettings> = {},
+    settings: Partial<ExperimentsSettings> | (() => Partial<ExperimentsSettings>) = {},
     options: OrxBackendOptions = {},
   ) {
-    this.settings = { ...DEFAULT_SETTINGS, ...settings };
+    this.getSettings = typeof settings === "function" ? settings : () => settings;
+    const initial = this.resolveSettings();
+    this.lastOrxBinaryPath = initial.orxBinaryPath.trim();
+    this.lastOrxDataDir = initial.orxDataDir.trim();
     this.options = options;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.endpoint =
@@ -639,10 +642,38 @@ export class OrxBackend implements RunBackend {
         : null;
   }
 
+  private resolveSettings(): ExperimentsSettings {
+    return { ...DEFAULT_SETTINGS, ...this.getSettings() };
+  }
+
+  /**
+   * Read the latest settings and drop caches whose source path changed so edits
+   * to `orxBinaryPath` / `orxDataDir` take effect without reloading the plugin.
+   */
+  private refreshCachedSettings(): ExperimentsSettings {
+    const current = this.resolveSettings();
+    const binaryPath = current.orxBinaryPath.trim();
+    const dataDir = current.orxDataDir.trim();
+    if (binaryPath !== this.lastOrxBinaryPath) {
+      this.lastOrxBinaryPath = binaryPath;
+      this.binaryPath = undefined;
+      this.version = undefined;
+    }
+    if (dataDir !== this.lastOrxDataDir) {
+      this.lastOrxDataDir = dataDir;
+      this.dataDir = undefined;
+      if (!(this.options.baseUrl && this.options.token)) {
+        this.endpoint = null;
+      }
+    }
+    return current;
+  }
+
   async findOrxBinary(): Promise<string | null> {
+    const settings = this.refreshCachedSettings();
     if (this.binaryPath !== undefined) return this.binaryPath;
     const candidates: Array<string | undefined> = [
-      this.settings.orxBinaryPath || undefined,
+      settings.orxBinaryPath.trim() || undefined,
       this.options.orxBinaryPath,
       process.env.ORX_BIN || undefined,
     ];
@@ -689,9 +720,10 @@ export class OrxBackend implements RunBackend {
   }
 
   async findDataDir(): Promise<string> {
+    const settings = this.refreshCachedSettings();
     if (this.dataDir) return this.dataDir;
-    if (this.settings.orxDataDir.trim()) {
-      this.dataDir = path.resolve(this.settings.orxDataDir.trim());
+    if (settings.orxDataDir.trim()) {
+      this.dataDir = path.resolve(settings.orxDataDir.trim());
       return this.dataDir;
     }
     if (this.options.dataDir) {
@@ -821,6 +853,7 @@ export class OrxBackend implements RunBackend {
   }
 
   private async requireEndpoint(): Promise<ServerEndpoint> {
+    this.refreshCachedSettings();
     if (this.endpoint) return this.endpoint;
     await this.ensureReady();
     if (!this.endpoint) throw new Error("OpenResearch's local server is not available.");
@@ -892,6 +925,7 @@ export class OrxBackend implements RunBackend {
   }
 
   async ensureReady(): Promise<BackendHealth> {
+    this.refreshCachedSettings();
     if (this.endpoint) return this.getHealth();
 
     const live = await this.discoverLive();
@@ -1026,12 +1060,13 @@ export class OrxBackend implements RunBackend {
   async submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot> {
     const body: Record<string, unknown> = {
       exp_id: input.orxExperimentId,
-      backend: input.backend,
       no_container: false,
       force: input.force === true,
       forwarded: true,
       telemetry_suppressed: false,
     };
+    const backend = input.backend?.trim();
+    if (backend) body.backend = backend;
     if (input.host) body.host = input.host;
     if (input.flavor) body.flavor = input.flavor;
     if (input.partition) body.partition = input.partition;

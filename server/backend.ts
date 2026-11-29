@@ -38,7 +38,7 @@ export interface SubmitRunBackendInput {
   orxProjectId: string;
   orxExperimentId: string;
   projectRoot: string;
-  backend: string;
+  backend?: string;
   host?: string;
   flavor?: string;
   command?: string;

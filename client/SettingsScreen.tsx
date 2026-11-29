@@ -8,7 +8,6 @@ import {
   SettingsCard,
   SettingsInput,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
   ScrollView,
   useToast,
@@ -16,14 +15,6 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { experimentsSettings, type ExperimentsSettings } from "../shared/settings";
-
-type Backend = ExperimentsSettings["defaultBackend"];
-
-const BACKEND_OPTIONS: readonly { label: string; value: Backend }[] = [
-  { label: "Local", value: "local" },
-  { label: "Slurm", value: "slurm" },
-  { label: "SSH", value: "ssh" },
-];
 
 function sameValues(a: ExperimentsSettings, b: ExperimentsSettings): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -158,7 +149,7 @@ export function SettingsScreen(props: PluginSurfaceProps) {
           Experiments
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-          Configure the orx engine, default compute backend, and agent integration.
+          Configure the orx engine and agent integration.
         </Text>
       </View>
 
@@ -185,25 +176,15 @@ export function SettingsScreen(props: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Compute Defaults">
+      <SettingsSection title="Compute">
         <SettingsCard>
-          <SettingsSelect<Backend>
-            label="Default backend"
-            hint="Backend used when a run does not specify one."
-            value={values.defaultBackend}
-            options={BACKEND_OPTIONS}
-            onValueChange={(next) => update("defaultBackend", next)}
-            disabled={disabled}
-          />
-          <SettingsInput
-            key={`slurm-${state.revision}`}
-            label="Default Slurm host"
-            hint="Alias of the Slurm login host to submit through by default."
-            placeholder="e.g. cluster-login"
-            initialValue={values.defaultSlurmHost}
-            onChangeText={(text) => update("defaultSlurmHost", text)}
-            disabled={disabled}
-          />
+          <View style={{ paddingHorizontal: 14, paddingVertical: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
+              The default compute backend and flavor are configured in the Compute screen. Open
+              Compute from the sidebar footer, or use the command center and choose "Open
+              experiment compute".
+            </Text>
+          </View>
         </SettingsCard>
       </SettingsSection>
 

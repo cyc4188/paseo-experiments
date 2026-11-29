@@ -541,13 +541,11 @@ export class ExperimentsService {
       this.broadcast({ kind: "experiment_updated", experiment });
     }
 
-    const settings = this.getSettings();
-    const backendKind = input.backend ?? settings.defaultBackend;
-    const host =
-      input.host ??
-      (backendKind === "slurm" && settings.defaultSlurmHost.trim()
-        ? settings.defaultSlurmHost.trim()
-        : undefined);
+    // Leave `backend` undefined when omitted so OpenResearch resolves its own
+    // project -> machine -> local default and fails closed if that target is down.
+    const backendKind = input.backend?.trim() || undefined;
+    const flavor = input.flavor;
+    const host = input.host;
     const command = input.command ?? experiment.runCommand;
 
     if (experiment.branchName && snapshot.commitSha) {
@@ -560,7 +558,7 @@ export class ExperimentsService {
       projectRoot: experiment.projectRoot,
       backend: backendKind,
       host,
-      flavor: input.flavor,
+      flavor,
       command,
       partition: input.partition,
       qos: input.qos,
@@ -578,8 +576,8 @@ export class ExperimentsService {
       launchedByAgentId: input.agentId ?? null,
       phase: submitted.phase,
       contact: submitted.contact,
-      backendKind: submitted.backendKind || backendKind,
-      backendLabel: submitted.backendLabel || backendKind,
+      backendKind: submitted.backendKind || backendKind || "local",
+      backendLabel: submitted.backendLabel || backendKind || "local",
       host: submitted.host ?? host ?? null,
       command: submitted.command || command,
       commitSha: snapshot.commitSha ?? submitted.commitSha,
@@ -817,41 +815,34 @@ export class ExperimentsService {
   }
 
   private async describeConfiguredComputeLine(): Promise<string | null> {
-    const settings = this.getSettings();
-    if (this.backend.getComputeOverview) {
-      try {
-        const overview = await Promise.race([
-          this.backend.getComputeOverview(),
-          new Promise<null>((resolve) => {
-            const timer = setTimeout(() => resolve(null), 1_500);
-            (timer as { unref?: () => void }).unref?.();
-          }),
-        ]);
-        if (overview) {
-          const defaultTarget = overview.targets.find((t) => t.id === overview.defaultBackend);
-          const readyIds = overview.targets.filter((t) => t.configured).map((t) => t.id);
-          const defaultSummary = defaultTarget?.summary ? ` (${defaultTarget.summary})` : "";
-          const readyPart = readyIds.length > 0 ? `; ready backends: ${readyIds.join(", ")}` : "";
-          return `Configured compute: default=${overview.defaultBackend}${defaultSummary}${readyPart}.`;
-        }
-      } catch {
-        // Best-effort: never delay or fail interactive agent launch if orx is offline.
-      }
+    if (!this.backend.getComputeOverview) return null;
+    try {
+      const overview = await Promise.race([
+        this.backend.getComputeOverview(),
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), 1_500);
+          (timer as { unref?: () => void }).unref?.();
+        }),
+      ]);
+      if (!overview) return null;
+      const defaultTarget = overview.targets.find((t) => t.id === overview.defaultBackend);
+      const readyIds = overview.targets.filter((t) => t.configured).map((t) => t.id);
+      const defaultSummary = defaultTarget?.summary ? ` (${defaultTarget.summary})` : "";
+      const readyPart = readyIds.length > 0 ? `; ready backends: ${readyIds.join(", ")}` : "";
+      return `Configured compute: default=${overview.defaultBackend}${defaultSummary}${readyPart}.`;
+    } catch {
+      // Best-effort: never delay or fail interactive agent launch if orx is offline.
+      return null;
     }
-    const hostSuffix =
-      settings.defaultBackend === "slurm" && settings.defaultSlurmHost.trim()
-        ? ` (host=${settings.defaultSlurmHost.trim()})`
-        : "";
-    return `Configured compute: default=${settings.defaultBackend}${hostSuffix}.`;
   }
 
   async getComputeOverview(): Promise<ComputeOverview> {
     await this.backend.ensureReady();
     if (!this.backend.getComputeOverview) {
       return {
-        defaultBackend: this.getSettings().defaultBackend,
+        defaultBackend: "local",
         defaultFlavor: null,
-        configuredDefaultBackend: this.getSettings().defaultBackend,
+        configuredDefaultBackend: "local",
         configuredDefaultFlavor: null,
         targets: [],
         localHardware: null,
