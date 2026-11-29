@@ -436,10 +436,10 @@ function ScopeTabs({
     <View
       style={{
         flexDirection: "row",
-        padding: 3,
-        gap: 3,
-        borderRadius: 10,
-        backgroundColor: theme.colors.surface1,
+        padding: 2,
+        gap: 2,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface0,
         borderWidth: 1,
         borderColor: theme.colors.border,
         alignSelf: "flex-start",
@@ -455,19 +455,89 @@ function ScopeTabs({
             onPress={() => onChange(option.value)}
             style={({ pressed }) => [
               {
-                paddingHorizontal: 11,
-                paddingVertical: 6,
-                borderRadius: 7,
-                backgroundColor: active ? theme.colors.accent : "transparent",
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: active ? theme.colors.surface2 : "transparent",
+                borderWidth: 1,
+                borderColor: active ? theme.colors.border : "transparent",
                 opacity: pressed ? 0.8 : 1,
               },
             ]}
           >
             <Text
               style={{
-                color: active ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                 fontSize: 12,
-                fontWeight: active ? "700" : "500",
+                fontWeight: active ? "600" : "500",
+              }}
+            >
+              {option.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function ProjectModeControl({
+  mode,
+  active,
+  disabled,
+  onChange,
+  theme,
+}: {
+  mode: ProjectExperimentMode;
+  active: boolean;
+  disabled: boolean;
+  onChange: (next: ProjectExperimentMode) => void;
+  theme: PluginTheme;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        padding: 2,
+        gap: 2,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface0,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+      }}
+    >
+      {PROJECT_MODE_OPTIONS.map((option) => {
+        const selected = option.value === mode;
+        const dotColor = active ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
+        return (
+          <Pressable
+            key={option.value}
+            accessibilityRole="button"
+            accessibilityLabel={`Agent experiment tools ${option.label}`}
+            disabled={disabled}
+            onPress={() => onChange(option.value)}
+            style={({ pressed }) => [
+              {
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 6,
+                backgroundColor: selected ? theme.colors.surface2 : "transparent",
+                borderWidth: 1,
+                borderColor: selected ? theme.colors.border : "transparent",
+                opacity: disabled ? 0.5 : pressed ? 0.78 : 1,
+              },
+            ]}
+          >
+            {selected ? <StatusDot color={dotColor} size={6} /> : null}
+            <Text
+              style={{
+                color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: 11,
+                fontWeight: selected ? "600" : "500",
               }}
             >
               {option.label}
@@ -488,21 +558,49 @@ function ActiveCountsBadge({
   flagged: number;
   theme: PluginTheme;
 }) {
+  if (running === 0 && flagged === 0) return null;
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <StatusDot color={theme.colors.accent} size={6} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {running} running
-        </Text>
-      </View>
-      <Text style={{ color: theme.colors.border, fontSize: 11 }}>·</Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <StatusDot color={theme.colors.statusWarning} size={6} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-          {flagged} flagged
-        </Text>
-      </View>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      {running > 0 ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: 999,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+          }}
+        >
+          <StatusDot color={theme.colors.accent} size={6} />
+          <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}>
+            {running} running
+          </Text>
+        </View>
+      ) : null}
+      {flagged > 0 ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: 999,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.statusWarning,
+          }}
+        >
+          <StatusDot color={theme.colors.statusWarning} size={6} />
+          <Text style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}>
+            {flagged} flagged
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -560,11 +658,13 @@ function ExperimentTreeNode({
         style={({ pressed }) => [
           {
             gap: 6,
-            paddingVertical: 9,
-            paddingHorizontal: 10,
-            borderRadius: 10,
+            paddingVertical: 10,
+            paddingHorizontal: 11,
+            borderRadius: 9,
             borderWidth: 1,
-            borderColor: selected ? theme.colors.accent : "transparent",
+            borderColor: selected ? theme.colors.border : "transparent",
+            borderLeftWidth: selected ? 3 : 1,
+            borderLeftColor: selected ? theme.colors.accent : "transparent",
             backgroundColor: selected ? theme.colors.surface2 : "transparent",
             opacity: pressed ? 0.8 : 1,
           },
@@ -572,15 +672,19 @@ function ExperimentTreeNode({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           {depth > 0 ? (
-            <Icon name="CornerDownRight" size={11} color={theme.colors.foregroundMuted} />
+            <Icon name="CornerDownRight" size={12} color={theme.colors.foregroundMuted} />
           ) : (
-            <Icon name="FlaskConical" size={12} color={theme.colors.foregroundMuted} />
+            <Icon
+              name="FlaskConical"
+              size={12}
+              color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
           )}
           <Text
             numberOfLines={2}
             style={{
               flexShrink: 1,
-              color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+              color: theme.colors.foreground,
               fontSize: 13,
               fontWeight: selected ? "700" : "600",
             }}
@@ -588,9 +692,9 @@ function ExperimentTreeNode({
             {experiment.title}
           </Text>
           {flags.length > 0 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginLeft: "auto" }}>
               <Icon name="Flag" size={11} color={theme.colors.statusWarning} />
-              <Text style={{ color: theme.colors.statusWarning, fontSize: 10 }}>
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 10, fontWeight: "700" }}>
                 {flags.length}
               </Text>
             </View>
@@ -601,15 +705,14 @@ function ExperimentTreeNode({
           {latest ? <PhaseBadge phase={latest.phase} theme={theme} /> : null}
           {latest ? <ContactBadge contact={latest.contact} theme={theme} /> : null}
           {latest ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Icon name="Server" size={10} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-                {latest.backendKind}
-                {latest.host ? ` · ${latest.host}` : ""}
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {latest.backendLabel}
               </Text>
             </View>
           ) : (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>No runs yet</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>No runs yet</Text>
           )}
         </View>
 
@@ -902,9 +1005,8 @@ function RunHistoryRow({
           </Text>
           <PhaseBadge phase={run.phase} theme={theme} />
           <ContactBadge contact={run.contact} theme={theme} />
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-            {run.backendKind}
-            {run.host ? ` · ${run.host}` : ""}
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {run.backendLabel}
           </Text>
         </Pressable>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginLeft: "auto" }}>
@@ -1176,17 +1278,52 @@ function LaunchBar({
           Launch a run
         </Text>
       </View>
-      <View style={{ flexDirection: compact ? "column" : "row", gap: 8 }}>
-        <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-          {BACKEND_OPTIONS.map((option) => (
-            <Chip
-              key={option}
-              label={option}
-              active={backend === option}
-              onPress={() => onChangeBackend(option)}
-              theme={theme}
-            />
-          ))}
+      <View style={{ flexDirection: compact ? "column" : "row", gap: 8, alignItems: compact ? "stretch" : "center" }}>
+        <View
+          style={{
+            flexDirection: "row",
+            padding: 2,
+            gap: 2,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface0,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            alignSelf: "flex-start",
+          }}
+        >
+          {BACKEND_OPTIONS.map((option) => {
+            const active = backend === option;
+            const label = option === "local" ? "Local" : option === "slurm" ? "Slurm" : "SSH";
+            return (
+              <Pressable
+                key={option}
+                accessibilityRole="button"
+                accessibilityLabel={`Backend ${label}`}
+                onPress={() => onChangeBackend(option)}
+                style={({ pressed }) => [
+                  {
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    backgroundColor: active ? theme.colors.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: active ? theme.colors.border : "transparent",
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    fontWeight: active ? "600" : "500",
+                  }}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
         <View
           style={{
@@ -1527,21 +1664,21 @@ function ExperimentDetails({
         </Pressable>
       ) : null}
 
-      <View style={[{ padding: 14, gap: 10 }, cardStyle(theme)]}>
-        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+      <View style={[{ padding: 16, gap: 12 }, cardStyle(theme)]}>
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
           <View style={{ flex: 1, gap: 4, minWidth: 0 }}>
             <Text
               style={{
                 color: theme.colors.foreground,
                 fontSize: 18,
-                fontWeight: "800",
+                fontWeight: "700",
                 lineHeight: 23,
               }}
             >
               {experiment.title}
             </Text>
             {experiment.description ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
                 {experiment.description}
               </Text>
             ) : null}
@@ -1549,36 +1686,51 @@ function ExperimentDetails({
           {latestRun ? <PhaseBadge phase={latestRun.phase} theme={theme} /> : null}
         </View>
 
-        <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-          {branch ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Icon name="GitBranch" size={11} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{branch}</Text>
-            </View>
-          ) : null}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Icon name="Terminal" size={11} color={theme.colors.foregroundMuted} />
-            <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {experiment.runCommand}
-            </Text>
-          </View>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {runs.length} run{runs.length === 1 ? "" : "s"}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          }}
+        >
+          <Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={2}
+            style={{ color: theme.colors.foreground, fontSize: 12, flexShrink: 1 }}
+          >
+            {experiment.runCommand}
           </Text>
         </View>
 
-        {experiment.createdByAgentId ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <AgentTag agentId={experiment.createdByAgentId} theme={theme} />
-            {canOpenAgent ? (
-              <Chip
-                label="Open source agent"
-                onPress={() => onOpenAgent(experiment.createdByAgentId as string)}
-                theme={theme}
-              />
-            ) : null}
-          </View>
-        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          {branch ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Icon name="GitBranch" size={12} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{branch}</Text>
+            </View>
+          ) : null}
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {runs.length} run{runs.length === 1 ? "" : "s"}
+          </Text>
+          {experiment.createdByAgentId ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginLeft: "auto" }}>
+              <AgentTag agentId={experiment.createdByAgentId} theme={theme} />
+              {canOpenAgent ? (
+                <Chip
+                  label="Open agent"
+                  onPress={() => onOpenAgent(experiment.createdByAgentId as string)}
+                  theme={theme}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </View>
       </View>
 
       <LaunchBar
@@ -2012,58 +2164,76 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
       }}
     >
       <ScrollView contentContainerStyle={{ padding: 12, gap: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "700" }}>
-            {scopeLabel}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            {scopeLabel} · {experiments.length}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-            {experiments.length} node{experiments.length === 1 ? "" : "s"}
-          </Text>
-          <View style={{ marginLeft: "auto" }}>
-            <Chip
-              label="New"
-              onPress={() => setCreateOpen(true)}
-              theme={theme}
-            />
-          </View>
+          {projectRoot ? (
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 11, flexShrink: 1 }}
+            >
+              {(scope === "project" ? projectRoot : workspace?.directory ?? projectRoot).split("/").pop()}
+            </Text>
+          ) : null}
         </View>
-        {scope === "project" && projectRoot ? (
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-            {projectRoot}
-          </Text>
-        ) : workspace ? (
-          <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-            {workspace.directory}
-          </Text>
-        ) : null}
 
         {forest.length === 0 ? (
-          <View style={{ gap: 8, paddingVertical: 18, alignItems: "center" }}>
-            <Icon name="FlaskConical" size={26} color={theme.colors.foregroundMuted} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              No experiments in this scope.
+          <View
+            style={{
+              gap: 10,
+              paddingVertical: 28,
+              paddingHorizontal: 16,
+              alignItems: "center",
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              marginTop: 4,
+            }}
+          >
+            <Icon name="FlaskConical" size={24} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              {projectModeQuery.data && !projectModeQuery.data.active
+                ? "Quiet in dev mode"
+                : "No experiments yet"}
             </Text>
-            {projectModeQuery.data && !projectModeQuery.data.active ? (
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 11,
-                  textAlign: "center",
-                  maxWidth: 260,
-                }}
-              >
-                Agent exp_* tools stay quiet in everyday dev repos until enabled or an experiment is created.
-              </Text>
-            ) : null}
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
-              <Chip label="+ New Experiment" onPress={() => setCreateOpen(true)} theme={theme} />
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 12,
+                textAlign: "center",
+                lineHeight: 17,
+                maxWidth: 260,
+              }}
+            >
+              {projectModeQuery.data && !projectModeQuery.data.active
+                ? "Experiment tools stay off for regular coding repos. Enable them here or create a baseline to start tracking runs."
+                : "Create a baseline here, or ask an agent to run training or evaluation jobs."}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "center", marginTop: 2 }}>
               {projectModeQuery.data && !projectModeQuery.data.active ? (
-                <Chip
-                  label={savingMode ? "Enabling..." : "Enable Agent Tools"}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Enable experiments for this project"
+                  disabled={savingMode}
                   onPress={() => void handleSetProjectMode("on")}
-                  theme={theme}
-                />
+                  style={({ pressed }) => [
+                    {
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: 8,
+                      backgroundColor: theme.colors.accent,
+                      opacity: savingMode ? 0.5 : pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                    {savingMode ? "Enabling…" : "Turn on for project"}
+                  </Text>
+                </Pressable>
               ) : null}
+              <Chip label="Create baseline" onPress={() => setCreateOpen(true)} theme={theme} />
             </View>
           </View>
         ) : (
@@ -2140,19 +2310,18 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View
         style={{
-          paddingHorizontal: 12,
-          paddingTop: 12,
-          paddingBottom: 9,
-          gap: 8,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          gap: 10,
           borderBottomWidth: 1,
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface1,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
-            <Icon name="FlaskConical" size={18} color={theme.colors.accent} />
-            <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "800" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+            <Icon name="FlaskConical" size={16} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "700" }}>
               Experiments
             </Text>
             <ActiveCountsBadge
@@ -2161,7 +2330,16 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
               theme={theme}
             />
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginLeft: "auto", flexWrap: "wrap" }}>
+            {projectRoot && projectModeQuery.data ? (
+              <ProjectModeControl
+                mode={projectModeQuery.data.mode}
+                active={projectModeQuery.data.active}
+                disabled={savingMode}
+                onChange={(next) => void handleSetProjectMode(next)}
+                theme={theme}
+              />
+            ) : null}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Refresh experiments"
@@ -2189,7 +2367,7 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
                   alignItems: "center",
                   gap: 5,
                   paddingHorizontal: 11,
-                  paddingVertical: 7,
+                  paddingVertical: 6,
                   borderRadius: 8,
                   backgroundColor: theme.colors.accent,
                   opacity: pressed ? 0.8 : 1,
@@ -2201,65 +2379,14 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
                 style={{
                   color: theme.colors.accentForeground,
                   fontSize: 12,
-                  fontWeight: "700",
+                  fontWeight: "600",
                 }}
               >
-                New Experiment
+                New
               </Text>
             </Pressable>
           </View>
         </View>
-        {projectRoot && projectModeQuery.data ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-              Project mode:
-            </Text>
-            {PROJECT_MODE_OPTIONS.map((option) => {
-              const selected = projectModeQuery.data.mode === option.value;
-              return (
-                <Pressable
-                  key={option.value}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Project experiment mode ${option.label}`}
-                  disabled={savingMode}
-                  onPress={() => void handleSetProjectMode(option.value)}
-                  style={({ pressed }) => [
-                    {
-                      paddingHorizontal: 8,
-                      paddingVertical: 3,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: selected ? theme.colors.accent : theme.colors.border,
-                      backgroundColor: selected ? theme.colors.accent : theme.colors.surface0,
-                      opacity: savingMode ? 0.5 : pressed ? 0.72 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: selected ? theme.colors.accentForeground : theme.colors.foreground,
-                      fontSize: 11,
-                      fontWeight: selected ? "700" : "500",
-                    }}
-                  >
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            <Text
-              style={{
-                color: projectModeQuery.data.active
-                  ? theme.colors.statusSuccess
-                  : theme.colors.foregroundMuted,
-                fontSize: 11,
-                fontWeight: "600",
-              }}
-            >
-              {projectModeQuery.data.active ? "· exp_* active" : "· quiet (dev mode)"}
-            </Text>
-          </View>
-        ) : null}
 
         <View
           style={{
