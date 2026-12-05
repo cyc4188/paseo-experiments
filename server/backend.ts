@@ -34,6 +34,26 @@ export interface CreateExperimentBackendResult {
   branchName: string | null;
 }
 
+export interface BackendProjectSummary {
+  orxProjectId: string;
+  projectRoot: string;
+  name?: string;
+}
+
+export interface BackendExperimentSummary {
+  orxExperimentId: string;
+  orxProjectId: string;
+  parentOrxExperimentId: string | null;
+  slug: string;
+  title: string;
+  description: string | null;
+  runCommand: string;
+  branchName: string | null;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface SubmitRunBackendInput {
   orxProjectId: string;
   orxExperimentId: string;
@@ -97,6 +117,9 @@ export interface RunBackend {
   getHealth(): Promise<BackendHealth>;
   ensureReady(): Promise<BackendHealth>;
   ensureProject(projectRoot: string): Promise<{ orxProjectId: string }>;
+  findProject?(projectRoot: string): Promise<BackendProjectSummary | null>;
+  listProjects?(): Promise<BackendProjectSummary[]>;
+  listExperiments?(orxProjectId: string): Promise<BackendExperimentSummary[]>;
   createExperiment(input: CreateExperimentBackendInput): Promise<CreateExperimentBackendResult>;
   submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot>;
   getRun(orxRunId: string): Promise<BackendRunSnapshot | null>;

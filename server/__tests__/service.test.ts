@@ -109,8 +109,12 @@ class FakeBackend implements RunBackend {
   readonly logs = new Map<string, string>();
   readonly subscriptions = new Set<Subscription>();
   readonly submitInputs: SubmitRunBackendInput[] = [];
+  readonly ensureProjectCalls: string[] = [];
   defaultBackendKind = "local";
   getComputeOverview?: RunBackend["getComputeOverview"];
+  findProject?: RunBackend["findProject"];
+  listProjects?: RunBackend["listProjects"];
+  listExperiments?: RunBackend["listExperiments"];
   createCount = 0;
   runCount = 0;
   disposed = false;
@@ -123,7 +127,8 @@ class FakeBackend implements RunBackend {
     return { ...this.health };
   }
 
-  async ensureProject(): Promise<{ orxProjectId: string }> {
+  async ensureProject(projectRoot: string): Promise<{ orxProjectId: string }> {
+    this.ensureProjectCalls.push(projectRoot);
     return { orxProjectId: "orx_project_1" };
   }
 
@@ -842,6 +847,7 @@ test("buildAgentSystemPrompt includes dynamic compute summary and exp_guide serv
   });
 
   const prompt = await harness.service.buildAgentSystemPrompt();
+  assert.match(prompt, /NEVER run `orx` CLI commands directly in shell/);
   assert.match(prompt, /Normal shell:/);
   assert.match(prompt, /exp_create \+ exp_run:/);
   assert.match(prompt, /default=slurm \(Login node hpc3 \/ partition debug\)/);
@@ -855,4 +861,126 @@ test("buildAgentSystemPrompt includes dynamic compute summary and exp_guide serv
   const treeGuide = await harness.runTool("exp_guide", { topic: "tree" }, "agent_a");
   assert.equal(treeGuide.isError, undefined);
   assert.match(treeGuide.text ?? "", /parentExperimentId/);
+});
+
+test("setProjectMode(on) registers the repository in orx and syncs external CLI experiments", async (t) => {
+  const harness = createHarness(t);
+  const externalParent = {
+    orxExperimentId: "orx_ext_root",
+    orxProjectId: "orx_project_1",
+    parentOrxExperimentId: null,
+    slug: "qwen-sft-baseline",
+    title: "Qwen2.5-VL SFT baseline",
+    description: "Created via orx CLI",
+    runCommand: "bash scripts/train.sh",
+    branchName: "orx/qwen-sft-baseline",
+    archived: false,
+    createdAt: 1000,
+    updatedAt: 1500,
+  };
+  const externalChild = {
+    orxExperimentId: "orx_ext_child",
+    orxProjectId: "orx_project_1",
+    parentOrxExperimentId: "orx_ext_root",
+    slug: "qwen-sft-lr-low",
+    title: "Lower LR sweep",
+    description: null,
+    runCommand: "bash scripts/train.sh",
+    branchName: "orx/qwen-sft-lr-low",
+    archived: false,
+    createdAt: 2000,
+    updatedAt: 2500,
+  };
+  const externalRun = snapshot({
+    orxRunId: "orx_ext_run_1",
+    orxExperimentId: "orx_ext_root",
+    orxProjectId: "orx_project_1",
+    phase: "running",
+    backendKind: "slurm",
+    backendLabel: "Slurm",
+    host: "hpc3",
+    command: "bash scripts/train.sh",
+  });
+
+  // Return child before parent intentionally to verify parent-first topological sorting.
+  harness.backend.listExperiments = async () => [externalChild, externalParent];
+  harness.backend.snapshots.set(externalRun.orxRunId, externalRun);
+
+  const mode = await harness.service.setProjectMode(harness.repo, "on");
+  assert.equal(mode.active, true);
+  assert.equal(harness.backend.ensureProjectCalls.length, 1);
+  assert.equal(harness.store.getProjectByRoot(mode.projectRoot)?.orxProjectId, "orx_project_1");
+
+  // External experiments must show up in both workspace scope and exp_status!
+  const workspaceView = await harness.service.listExperiments({
+    scope: "workspace",
+    workspaceId: "wks_1",
+    projectRoot: harness.repo,
+  });
+  assert.equal(workspaceView.experiments.length, 2);
+  assert.equal(workspaceView.runs.length, 1);
+  assert.equal(workspaceView.runs[0]?.orxRunId, "orx_ext_run_1");
+  const rootExp = workspaceView.experiments.find((e) => e.orxExperimentId === "orx_ext_root");
+  const childExp = workspaceView.experiments.find((e) => e.orxExperimentId === "orx_ext_child");
+  assert.ok(rootExp && childExp);
+  assert.equal(childExp.parentExperimentId, rootExp.id);
+
+  const statusTool = await harness.runTool("exp_status", {}, "agent_a");
+  assert.equal(statusTool.isError, undefined, statusTool.text);
+  assert.match(statusTool.text ?? "", /Qwen2\.5-VL SFT baseline/);
+  assert.match(statusTool.text ?? "", /slurm/);
+});
+
+test("SSE run_changed for an unknown orx experiment imports it and broadcasts to workspace listeners", async (t) => {
+  const harness = createHarness(t);
+  const externalExp = {
+    orxExperimentId: "orx_live_exp",
+    orxProjectId: "orx_live_proj",
+    parentOrxExperimentId: null,
+    slug: "live-cli-exp",
+    title: "Live CLI experiment",
+    description: null,
+    runCommand: "python train.py",
+    branchName: "orx/live-cli-exp",
+    archived: false,
+    createdAt: 3000,
+    updatedAt: 3000,
+  };
+  harness.backend.listProjects = async () => [
+    { orxProjectId: "orx_live_proj", projectRoot: harness.repo, name: "repo" },
+  ];
+  harness.backend.listExperiments = async () => [externalExp];
+
+  const received: string[] = [];
+  const off = harness.service.addRunsListener(
+    { workspaceId: "wks_1", projectRoot: harness.repo },
+    (event) => {
+      if (event.kind === "run_updated" && event.run) {
+        received.push(event.run.orxRunId ?? "");
+      }
+    },
+  );
+  t.after(off);
+
+  await harness.service.handleBackendEvent({
+    type: "run_changed",
+    orxRunId: "orx_live_run",
+    snapshot: snapshot({
+      orxRunId: "orx_live_run",
+      orxExperimentId: "orx_live_exp",
+      orxProjectId: "orx_live_proj",
+      phase: "running",
+      backendKind: "slurm",
+      backendLabel: "Slurm",
+      host: "hpc3",
+    }),
+  });
+
+  assert.deepEqual(received, ["orx_live_run"]);
+  const imported = harness.store.getExperimentByOrxId("orx_live_exp");
+  assert.ok(imported);
+  assert.equal(imported.title, "Live CLI experiment");
+  const importedRun = harness.store.getRunByOrxId("orx_live_run");
+  assert.ok(importedRun);
+  assert.equal(importedRun.phase, "running");
 });

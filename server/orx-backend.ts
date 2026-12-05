@@ -6,7 +6,9 @@ import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import type {
   BackendEvent,
+  BackendExperimentSummary,
   BackendHealth,
+  BackendProjectSummary,
   BackendRunSnapshot,
   CreateExperimentBackendInput,
   CreateExperimentBackendResult,
@@ -952,18 +954,35 @@ export class OrxBackend implements RunBackend {
     throw new Error(`Timed out waiting for the detached OpenResearch server (${timeout}ms).`);
   }
 
-  async ensureProject(projectRoot: string): Promise<{ orxProjectId: string }> {
-    const wanted = canonicalPath(projectRoot);
+  async listProjects(): Promise<BackendProjectSummary[]> {
     const list = await this.requestJson<{ projects?: Array<Record<string, unknown>> }>(
       "/api/projects",
     );
-    const projects = list?.projects ?? [];
-    const existing = projects.find((project) => {
-      const raw = project.path ?? project.repoPath;
-      return typeof raw === "string" && canonicalPath(raw) === wanted;
-    });
-    if (existing && typeof existing.id === "string") {
-      return { orxProjectId: existing.id };
+    const results: BackendProjectSummary[] = [];
+    for (const project of list?.projects ?? []) {
+      const id = asString(project.id);
+      const rawPath = asString(project.path) ?? asString(project.repoPath);
+      if (!id || !rawPath) continue;
+      results.push({
+        orxProjectId: id,
+        projectRoot: canonicalPath(rawPath),
+        name: asString(project.name) ?? undefined,
+      });
+    }
+    return results;
+  }
+
+  async findProject(projectRoot: string): Promise<BackendProjectSummary | null> {
+    const wanted = canonicalPath(projectRoot);
+    const projects = await this.listProjects();
+    return projects.find((project) => canonicalPath(project.projectRoot) === wanted) ?? null;
+  }
+
+  async ensureProject(projectRoot: string): Promise<{ orxProjectId: string }> {
+    const wanted = canonicalPath(projectRoot);
+    const existing = await this.findProject(wanted);
+    if (existing) {
+      return { orxProjectId: existing.orxProjectId };
     }
 
     try {
@@ -976,15 +995,9 @@ export class OrxBackend implements RunBackend {
         return { orxProjectId: record.id };
       }
     } catch (error) {
-      const retry = await this.requestJson<{ projects?: Array<Record<string, unknown>> }>(
-        "/api/projects",
-      );
-      const found = (retry?.projects ?? []).find((project) => {
-        const raw = project.path ?? project.repoPath;
-        return typeof raw === "string" && canonicalPath(raw) === wanted;
-      });
-      if (found && typeof found.id === "string") {
-        return { orxProjectId: found.id };
+      const found = await this.findProject(wanted).catch(() => null);
+      if (found) {
+        return { orxProjectId: found.orxProjectId };
       }
       throw error;
     }
@@ -996,7 +1009,7 @@ export class OrxBackend implements RunBackend {
     input: CreateExperimentBackendInput,
   ): Promise<CreateExperimentBackendResult> {
     const { orxProjectId } = await this.ensureProject(input.projectRoot);
-    const before = await this.listExperiments(orxProjectId);
+    const before = await this.listExperimentsRaw(orxProjectId);
     const beforeIds = new Set(before.map((experiment) => experiment.id));
 
     const binary = await this.findOrxBinary();
@@ -1022,7 +1035,7 @@ export class OrxBackend implements RunBackend {
     const deadline = Date.now() + 5_000;
     let created: Record<string, unknown> | null = null;
     while (Date.now() < deadline) {
-      const experiments = await this.listExperiments(orxProjectId);
+      const experiments = await this.listExperimentsRaw(orxProjectId);
       created =
         experiments
           .filter((experiment) => !beforeIds.has(experiment.id))
@@ -1046,7 +1059,7 @@ export class OrxBackend implements RunBackend {
     };
   }
 
-  private async listExperiments(
+  private async listExperimentsRaw(
     orxProjectId: string,
   ): Promise<Array<Record<string, unknown>>> {
     const result = await this.requestJson<{ experiments?: Array<Record<string, unknown>> }>(
@@ -1055,6 +1068,32 @@ export class OrxBackend implements RunBackend {
     return (result?.experiments ?? []).filter(
       (experiment) => typeof experiment.id === "string",
     );
+  }
+
+  async listExperiments(orxProjectId: string): Promise<BackendExperimentSummary[]> {
+    const rows = await this.listExperimentsRaw(orxProjectId);
+    const now = Date.now();
+    return rows.map((row) => {
+      const id = String(row.id);
+      const slug = asString(row.slug) ?? id;
+      const title = asString(row.title)?.trim() || slug;
+      const createdAt = asNumber(row.createdAt) ?? asNumber(row.created_at) ?? now;
+      const updatedAt = asNumber(row.updatedAt) ?? asNumber(row.updated_at) ?? createdAt;
+      return {
+        orxExperimentId: id,
+        orxProjectId: asString(row.projectId) ?? asString(row.project_id) ?? orxProjectId,
+        parentOrxExperimentId:
+          asString(row.parentExperimentId) ?? asString(row.parent_experiment_id) ?? null,
+        slug,
+        title,
+        description: asString(row.description) ?? null,
+        runCommand: asString(row.runCommand) ?? asString(row.run_command) ?? "",
+        branchName: asString(row.branchName) ?? asString(row.branch_name) ?? null,
+        archived: row.archived === true || row.archived === 1,
+        createdAt,
+        updatedAt,
+      };
+    });
   }
 
   async submitRun(input: SubmitRunBackendInput): Promise<BackendRunSnapshot> {

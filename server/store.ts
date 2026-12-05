@@ -224,6 +224,21 @@ export interface UpdateExperimentPatch {
   updatedAt?: number;
 }
 
+export interface UpsertBackendExperimentInput {
+  orxExperimentId: string;
+  orxProjectId: string;
+  projectRoot: string;
+  parentExperimentId?: string | null;
+  slug: string;
+  title: string;
+  description?: string | null;
+  runCommand: string;
+  branchName?: string | null;
+  archived?: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 export interface CreateRunInput {
   id?: string;
   orxRunId?: string | null;
@@ -695,6 +710,50 @@ export class ExperimentStore {
     return this.updateExperiment(id, { archived, updatedAt: now() });
   }
 
+  /**
+   * Idempotently import or refresh an experiment discovered in OpenResearch
+   * while preserving Paseo-owned attribution (`workspaceId`, `createdByAgentId`,
+   * `gitRef`).
+   */
+  upsertExperimentFromBackend(input: UpsertBackendExperimentInput): ExperimentRecord {
+    return this.tx(() => {
+      const existing = this.getExperimentByOrxId(input.orxExperimentId);
+      if (existing) {
+        return (
+          this.updateExperiment(existing.id, {
+            orxProjectId: input.orxProjectId,
+            projectRoot: existing.projectRoot || input.projectRoot,
+            parentExperimentId: input.parentExperimentId ?? existing.parentExperimentId,
+            slug: input.slug || existing.slug,
+            title: input.title || existing.title,
+            description: input.description ?? existing.description,
+            runCommand: input.runCommand || existing.runCommand,
+            branchName: input.branchName ?? existing.branchName,
+            archived: input.archived ?? existing.archived,
+            updatedAt: Math.max(existing.updatedAt, input.updatedAt ?? now()),
+          }) ?? existing
+        );
+      }
+      return this.createExperiment({
+        orxExperimentId: input.orxExperimentId,
+        orxProjectId: input.orxProjectId,
+        projectRoot: input.projectRoot,
+        workspaceId: null,
+        parentExperimentId: input.parentExperimentId ?? null,
+        slug: input.slug,
+        title: input.title,
+        description: input.description ?? null,
+        runCommand: input.runCommand,
+        branchName: input.branchName ?? null,
+        gitRef: null,
+        createdByAgentId: null,
+        archived: input.archived ?? false,
+        createdAt: input.createdAt,
+        updatedAt: input.updatedAt,
+      });
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Runs
   // ---------------------------------------------------------------------------
@@ -1034,25 +1093,49 @@ export class ExperimentStore {
     } else if (input.scope === 'workspace') {
       const workspaceId = input.workspaceId;
       if (!workspaceId) return emptyScopeResult();
+      const projectRoot = input.projectRoot;
 
-      experimentRows = this.db
-        .prepare(
-          `SELECT * FROM experiments
-           WHERE workspace_id = ? ${includeArchived ? '' : 'AND archived = 0'}
-           ORDER BY updated_at DESC`,
-        )
-        .all(workspaceId) as unknown as ExperimentRow[];
+      if (projectRoot) {
+        experimentRows = this.db
+          .prepare(
+            `SELECT * FROM experiments
+             WHERE (workspace_id = ? OR (workspace_id IS NULL AND project_root = ?))
+               ${includeArchived ? '' : 'AND archived = 0'}
+             ORDER BY updated_at DESC`,
+          )
+          .all(workspaceId, projectRoot) as unknown as ExperimentRow[];
 
-      const experimentIds = experimentRows.map((row) => row.id);
-      const placeholders = experimentIds.map(() => '?').join(', ');
-      runRows = this.db
-        .prepare(
-          `SELECT DISTINCT * FROM runs
-           WHERE (${experimentIds.length > 0 ? `experiment_id IN (${placeholders})` : '0'}
-                  OR workspace_id = ?)
-           ORDER BY updated_at DESC`,
-        )
-        .all(...experimentIds, workspaceId) as unknown as RunRow[];
+        const experimentIds = experimentRows.map((row) => row.id);
+        const placeholders = experimentIds.map(() => '?').join(', ');
+        runRows = this.db
+          .prepare(
+            `SELECT DISTINCT * FROM runs
+             WHERE (${experimentIds.length > 0 ? `experiment_id IN (${placeholders})` : '0'}
+                    OR workspace_id = ?
+                    OR (workspace_id IS NULL AND project_root = ?))
+             ORDER BY updated_at DESC`,
+          )
+          .all(...experimentIds, workspaceId, projectRoot) as unknown as RunRow[];
+      } else {
+        experimentRows = this.db
+          .prepare(
+            `SELECT * FROM experiments
+             WHERE workspace_id = ? ${includeArchived ? '' : 'AND archived = 0'}
+             ORDER BY updated_at DESC`,
+          )
+          .all(workspaceId) as unknown as ExperimentRow[];
+
+        const experimentIds = experimentRows.map((row) => row.id);
+        const placeholders = experimentIds.map(() => '?').join(', ');
+        runRows = this.db
+          .prepare(
+            `SELECT DISTINCT * FROM runs
+             WHERE (${experimentIds.length > 0 ? `experiment_id IN (${placeholders})` : '0'}
+                    OR workspace_id = ?)
+             ORDER BY updated_at DESC`,
+          )
+          .all(...experimentIds, workspaceId) as unknown as RunRow[];
+      }
     } else {
       const projectRoot = input.projectRoot;
       if (!projectRoot) return emptyScopeResult();
@@ -1134,11 +1217,19 @@ export class ExperimentStore {
     });
     const counts: ActiveCounts = projectRoot
       ? {
-          running: result.runs.filter((run) => run.workspaceId === workspaceId && !isTerminalPhase(run.phase)).length,
-          flagged: result.runs.filter(
-            (run) => run.workspaceId === workspaceId && run.flags.some((flag) => !flag.settled),
+          running: result.runs.filter(
+            (run) =>
+              (run.workspaceId === workspaceId || run.workspaceId === null) &&
+              !isTerminalPhase(run.phase),
           ).length,
-          total: result.runs.filter((run) => run.workspaceId === workspaceId).length,
+          flagged: result.runs.filter(
+            (run) =>
+              (run.workspaceId === workspaceId || run.workspaceId === null) &&
+              run.flags.some((flag) => !flag.settled),
+          ).length,
+          total: result.runs.filter(
+            (run) => run.workspaceId === workspaceId || run.workspaceId === null,
+          ).length,
         }
       : result.activeCounts;
     return { counts };

@@ -13,6 +13,10 @@ import type { ExperimentsService } from "./service";
 
 export const EXPERIMENT_SYSTEM_PROMPT = `Experiments are enabled for this project through the exp_* tools (backed by OpenResearch / orx).
 
+CRITICAL RULE — ALWAYS use exp_* tools instead of the \`orx\` CLI:
+- NEVER run \`orx\` CLI commands directly in shell (\`orx create-experiment\`, \`orx exp run\`, \`orx exp status\`, \`orx logs\`, \`orx exp cancel\`, \`orx up\`, etc.) — even if the user says "use orx".
+- Always use \`exp_create\`, \`exp_run\`, \`exp_status\`, \`exp_logs\`, \`exp_cancel\`, \`exp_flag\`, \`exp_wake\`, and \`exp_guide\`. They ARE backed by \`orx\` and automatically register the Git repository in \`orx\`, capture immutable snapshots, render live cards in Paseo, and wake you automatically via Outbox (no manual sleep or timer polling).
+
 When to use normal shell vs exp_* tools:
 - Normal shell: unit tests, typecheck, lint, formatting, quick (<30s) syntax/smoke checks, and everyday git/code edits.
 - exp_create + exp_run: model training, fine-tuning, full benchmark evaluation, hyperparameter sweeps/ablations, and any GPU, Slurm, SSH, or long-running (>1m) job. Do NOT run these blocking in shell or hand-write sbatch scripts.
@@ -20,7 +24,7 @@ When to use normal shell vs exp_* tools:
 Workflow rules:
 - Commit code changes before calling exp_run so the immutable snapshot and experiment branch capture your exact code.
 - Omit \`backend\` in exp_run to use the configured default compute target. Switch backends only when the user explicitly names one; NEVER silently fall back to \`backend="local"\` or local shell when remote compute fails or is unreachable.
-- exp_run is asynchronous: it returns immediately with a run ID and renders a live card in this conversation. Do NOT poll or sleep; end your turn or continue unrelated work. You will be woken automatically when the run finishes or raises a flag.
+- exp_run is asynchronous: it returns immediately with a run ID and renders a live card in this conversation. Do NOT poll, sleep, or set timers; end your turn or continue unrelated work. You will be woken automatically when the run finishes or raises a flag.
 - Use exp_status to inspect the experiment tree, exp_logs to read output, exp_flag to resolve anomalous flags, exp_cancel to stop a run, and exp_wake to subscribe to another agent's run.
 - Call exp_guide(topic="metrics"|"tree"|"compute") on demand when you need live metric reporting (::orx:: / orx_run.py), multi-round experiment tree conventions, or Slurm/SSH compute guidance.`;
 
@@ -111,7 +115,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
     name: "exp_create",
     title: "Create experiment",
     description:
-      "Create an experiment node in the current project/workspace. The project root is resolved from the agent's working directory.",
+      "Create an experiment node in OpenResearch (orx) for the current project/workspace, automatically registering the Git repository if needed. Always use this instead of running `orx create-experiment` or `orx up` in shell.",
     input: z.object({
       title: z.string().min(1),
       runCommand: z.string().min(1),
@@ -155,10 +159,23 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
     name: "exp_run",
     title: "Launch experiment run",
     description:
-      "Submit an experiment run on local, Slurm, or SSH compute. Returns immediately with a run ID and renders a live card in this conversation.",
+      "Submit an asynchronous experiment run through OpenResearch (orx) on the configured default compute target (or an explicitly named backend). Always use this instead of running `orx exp run` in shell; renders a live Paseo card and wakes you automatically on completion.",
     input: z.object({
       experimentId: z.string().min(1),
-      backend: z.enum(["local", "slurm", "ssh"]).optional(),
+      backend: z
+        .enum([
+          "local",
+          "slurm",
+          "ssh",
+          "ray",
+          "k8s",
+          "hf",
+          "modal",
+          "tinker",
+          "vercel",
+          "openresearch",
+        ])
+        .optional(),
       host: z.string().optional(),
       flavor: z.string().optional(),
       command: z.string().optional(),
@@ -193,10 +210,11 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
     name: "exp_status",
     title: "Experiment status",
     description:
-      "Show the status of a run, an experiment, or all experiments and runs for the current agent.",
+      "Show the status of a run, an experiment, or all experiments and runs in the current project (synced with OpenResearch / orx). Use this instead of running `orx exp status` in shell.",
     input: z.object({
       runId: z.string().optional(),
       experimentId: z.string().optional(),
+      scope: z.enum(["agent", "workspace", "project"]).optional(),
       includeArchived: z.boolean().optional(),
     }),
     execute: (input, context) =>
@@ -209,9 +227,13 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
           };
         }
 
+        const projectRoot = await resolveGitProjectRoot(context.agent.cwd);
+        const scope = input.scope ?? "project";
         const listed = await service.listExperiments({
-          scope: "agent",
+          scope,
           agentId: context.agent.id,
+          workspaceId: context.agent.workspaceId ?? undefined,
+          projectRoot,
           includeArchived: input.includeArchived ?? false,
         });
         const experiments = input.experimentId
@@ -267,7 +289,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
     name: "exp_logs",
     title: "Read run logs",
     description:
-      "Read logs for an experiment run. Supports tailBytes or a byte range. Reading a finished run marks it as read.",
+      "Read logs for an experiment run (use this instead of `orx logs` in shell). Supports tailBytes or a byte range. Reading a finished run marks it as read.",
     input: z.object({
       runId: z.string().min(1),
       start: z.number().int().nonnegative().optional(),
@@ -290,7 +312,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
   const expCancel = defineAgentTool({
     name: "exp_cancel",
     title: "Cancel experiment run",
-    description: "Cancel a running experiment run.",
+    description: "Cancel a running experiment run (use this instead of `orx exp cancel` in shell).",
     input: z.object({
       runId: z.string().min(1),
       reason: z.string().optional(),

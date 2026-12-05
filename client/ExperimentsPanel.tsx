@@ -1879,9 +1879,10 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
       try {
         const next = await updateProjectMode({ projectRoot, mode });
         queryClient.setQueryData([...QUERY_ROOT, "projectMode", projectRoot], next);
+        void queryClient.invalidateQueries({ queryKey: QUERY_ROOT });
         toast.show(
           next.active
-            ? `Experiments ${mode.toUpperCase()} (active for new agent sessions)`
+            ? `Experiments ${mode.toUpperCase()} (registered with orx; active for new agent sessions)`
             : `Experiments ${mode.toUpperCase()} (quiet for everyday dev)`,
           { variant: "success" },
         );

@@ -243,6 +243,15 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       if (!activation.active) {
         return;
       }
+      // Best-effort: register the repository in `orx` and import any existing
+      // experiments/runs without blocking interactive agent launch.
+      void Promise.race([
+        service.ensureProjectRegistered(request.cwd),
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), 1_500);
+          (timer as { unref?: () => void }).unref?.();
+        }),
+      ]).catch(() => undefined);
       const systemPrompt = await service.buildAgentSystemPrompt();
       const env =
         request.provider === "opencode"

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -23,6 +23,7 @@ import { RUN_TIMELINE_KIND, isTerminalPhase } from "../shared/types.ts";
 import { EXPERIMENT_SYSTEM_PROMPT } from "./tools.ts";
 import type {
   BackendEvent,
+  BackendExperimentSummary,
   BackendHealth,
   BackendRunSnapshot,
   LogReadResult,
@@ -196,6 +197,14 @@ function formatMetrics(run: RunRecord): string {
     .join(", ");
 }
 
+function normalizeRootPath(value: string): string {
+  try {
+    return realpathSync(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
 function preserveLocalCommitSha(
   snapshot: BackendRunSnapshot,
   previous: RunRecord | null,
@@ -204,6 +213,35 @@ function preserveLocalCommitSha(
     return { ...snapshot, commitSha: previous.commitSha };
   }
   return snapshot;
+}
+
+/**
+ * Order remote OpenResearch experiments so parents are upserted before children,
+ * breaking cycles or missing parents deterministically by creation timestamp.
+ */
+function sortExperimentsParentsFirst(
+  experiments: readonly BackendExperimentSummary[],
+): BackendExperimentSummary[] {
+  const byId = new Map(experiments.map((experiment) => [experiment.orxExperimentId, experiment]));
+  const ordered: BackendExperimentSummary[] = [];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+
+  const sorted = [...experiments].sort((left, right) => left.createdAt - right.createdAt);
+  const visit = (experiment: BackendExperimentSummary): void => {
+    if (visited.has(experiment.orxExperimentId) || visiting.has(experiment.orxExperimentId)) return;
+    visiting.add(experiment.orxExperimentId);
+    if (experiment.parentOrxExperimentId) {
+      const parent = byId.get(experiment.parentOrxExperimentId);
+      if (parent) visit(parent);
+    }
+    visiting.delete(experiment.orxExperimentId);
+    visited.add(experiment.orxExperimentId);
+    ordered.push(experiment);
+  };
+
+  for (const experiment of sorted) visit(experiment);
+  return ordered;
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -246,6 +284,7 @@ export class ExperimentsService {
   private eventLoopStarted = false;
   private eventAbort: AbortController | null = null;
   private eventQueue: Promise<void> = Promise.resolve();
+  private readonly projectSyncInFlight = new Map<string, Promise<void>>();
 
   constructor(options: ExperimentsServiceOptions) {
     this.store = options.store;
@@ -355,6 +394,9 @@ export class ExperimentsService {
 
   private async processRunSnapshot(snapshot: BackendRunSnapshot): Promise<void> {
     if (this.disposed) return;
+    if (!this.store.getExperimentByOrxId(snapshot.orxExperimentId)) {
+      await this.syncExperimentForSnapshot(snapshot);
+    }
     const previous = this.store.getRunByOrxId(snapshot.orxRunId) ?? null;
     let next: RunRecord;
     try {
@@ -372,6 +414,120 @@ export class ExperimentsService {
     const experiment = this.store.getExperiment(next.experimentId);
     await this.outbox.handleRunUpdate(previous, next, experiment);
     this.broadcast({ kind: "run_updated", run: next });
+  }
+
+  private async syncExperimentForSnapshot(snapshot: BackendRunSnapshot): Promise<void> {
+    if (!snapshot.orxProjectId || !this.backend.listExperiments) return;
+    try {
+      let projectRoot = this.store.getProjectByOrxId(snapshot.orxProjectId)?.projectRoot ?? null;
+      if (!projectRoot && this.backend.listProjects) {
+        const projects = await this.backend.listProjects();
+        const match = projects.find((project) => project.orxProjectId === snapshot.orxProjectId);
+        if (match) {
+          projectRoot = await resolveGitProjectRoot(match.projectRoot);
+        }
+      }
+      if (!projectRoot) return;
+      await this.syncProjectByOrxId(snapshot.orxProjectId, projectRoot, false);
+    } catch (error) {
+      this.logger?.warn?.(
+        "paseo-experiments: could not import unknown experiment from OpenResearch",
+        { orxProjectId: snapshot.orxProjectId, orxExperimentId: snapshot.orxExperimentId },
+        error,
+      );
+    }
+  }
+
+  /**
+   * Synchronize experiments and runs created outside Paseo (e.g. via `orx` CLI
+   * or `orx up` dashboard) for `projectRoot` into the local SQLite store.
+   * Read-only with respect to project creation: never registers an unregistered
+   * everyday dev repository in `orx`.
+   */
+  async syncProjectFromBackend(projectRoot: string): Promise<void> {
+    if (this.disposed || !this.backend.listExperiments) return;
+    const normalizedRoot = await resolveGitProjectRoot(projectRoot);
+    const existing = this.projectSyncInFlight.get(normalizedRoot);
+    if (existing) {
+      await existing;
+      return;
+    }
+
+    const task = (async () => {
+      try {
+        const project = this.store.getProjectByRoot(normalizedRoot);
+        let orxProjectId = project?.orxProjectId ?? null;
+        if (!orxProjectId) {
+          if (!this.backend.findProject) return;
+          const health = await this.backend.getHealth().catch(() => emptyHealth());
+          if (!health.serverRunning) return;
+          const found = await this.backend.findProject(normalizedRoot);
+          if (!found) return;
+          orxProjectId = found.orxProjectId;
+        }
+        await this.syncProjectByOrxId(orxProjectId, normalizedRoot, true);
+      } catch (error) {
+        this.logger?.warn?.(
+          "paseo-experiments: could not sync project from OpenResearch; using cached state",
+          { projectRoot: normalizedRoot },
+          error,
+        );
+      }
+    })();
+
+    this.projectSyncInFlight.set(normalizedRoot, task);
+    try {
+      await task;
+    } finally {
+      this.projectSyncInFlight.delete(normalizedRoot);
+    }
+  }
+
+  private async syncProjectByOrxId(
+    orxProjectId: string,
+    projectRoot: string,
+    includeRuns: boolean,
+  ): Promise<void> {
+    if (!this.backend.listExperiments) return;
+    this.store.upsertProject(projectRoot, orxProjectId);
+    const remoteExperiments = await this.backend.listExperiments(orxProjectId);
+    const ordered = sortExperimentsParentsFirst(remoteExperiments);
+    const localIdByOrxId = new Map<string, string>();
+
+    for (const remote of ordered) {
+      const parentLocalId = remote.parentOrxExperimentId
+        ? localIdByOrxId.get(remote.parentOrxExperimentId) ??
+          this.store.getExperimentByOrxId(remote.parentOrxExperimentId)?.id ??
+          null
+        : null;
+      const saved = this.store.upsertExperimentFromBackend({
+        orxExperimentId: remote.orxExperimentId,
+        orxProjectId: remote.orxProjectId || orxProjectId,
+        projectRoot,
+        parentExperimentId: parentLocalId,
+        slug: remote.slug,
+        title: remote.title,
+        description: remote.description,
+        runCommand: remote.runCommand,
+        branchName: remote.branchName,
+        archived: remote.archived,
+        createdAt: remote.createdAt,
+        updatedAt: remote.updatedAt,
+      });
+      localIdByOrxId.set(remote.orxExperimentId, saved.id);
+    }
+
+    if (!includeRuns) return;
+    const remoteRuns = await this.backend.listRuns({ orxProjectId });
+    for (const remoteRun of remoteRuns) {
+      if (!this.store.getExperimentByOrxId(remoteRun.orxExperimentId)) continue;
+      const previous = this.store.getRunByOrxId(remoteRun.orxRunId) ?? null;
+      try {
+        this.store.upsertRunFromBackend(preserveLocalCommitSha(remoteRun, previous));
+      } catch {
+        // Ignore runs whose experiment was concurrently deleted or unavailable.
+      }
+    }
   }
 
   private broadcast(event: RunsEvent): void {
@@ -393,11 +549,17 @@ export class ExperimentsService {
 
     if (filter.projectRoot) {
       const root = experiment?.projectRoot ?? run?.projectRoot;
-      if (root !== filter.projectRoot) return false;
+      if (!root || normalizeRootPath(root) !== normalizeRootPath(filter.projectRoot)) return false;
     }
     if (filter.workspaceId) {
       const workspaceId = experiment?.workspaceId ?? run?.workspaceId;
-      if (workspaceId !== filter.workspaceId) return false;
+      const root = experiment?.projectRoot ?? run?.projectRoot;
+      const importedForProject =
+        workspaceId === null &&
+        Boolean(filter.projectRoot) &&
+        Boolean(root) &&
+        normalizeRootPath(root!) === normalizeRootPath(filter.projectRoot!);
+      if (workspaceId !== filter.workspaceId && !importedForProject) return false;
     }
     if (filter.agentId) {
       const agentId = filter.agentId;
@@ -425,6 +587,7 @@ export class ExperimentsService {
     let projectRoot = input.projectRoot;
     if (projectRoot) {
       projectRoot = await resolveGitProjectRoot(projectRoot);
+      await this.syncProjectFromBackend(projectRoot);
     }
     const scope = input.scope ?? "workspace";
     const query: ListByScopeInput = {
@@ -802,9 +965,42 @@ export class ExperimentsService {
     return { projectRoot, mode, active: false, reason: "no_experiment_signals" };
   }
 
+  /**
+   * Ensure `cwd`'s Git repository is registered as an OpenResearch project and
+   * linked in SQLite, then import any existing experiments/runs from `orx`.
+   * Best-effort: returns the `orxProjectId` or `null` if `orx` is unavailable
+   * or the folder is not a valid Git repository yet.
+   */
+  async ensureProjectRegistered(cwd: string): Promise<string | null> {
+    const projectRoot = await resolveGitProjectRoot(cwd);
+    const existing = this.store.getProjectByRoot(projectRoot);
+    if (existing?.orxProjectId) {
+      await this.syncProjectFromBackend(projectRoot);
+      return existing.orxProjectId;
+    }
+    try {
+      const health = await this.backend.ensureReady();
+      if (!health.orxAvailable || !health.serverRunning) return null;
+      const { orxProjectId } = await this.backend.ensureProject(projectRoot);
+      this.store.upsertProject(projectRoot, orxProjectId);
+      await this.syncProjectFromBackend(projectRoot);
+      return orxProjectId;
+    } catch (error) {
+      this.logger?.warn?.(
+        "paseo-experiments: could not register repository with OpenResearch",
+        { projectRoot },
+        error,
+      );
+      return null;
+    }
+  }
+
   async setProjectMode(cwd: string, mode: ProjectExperimentMode): Promise<ProjectModeInfo> {
     const projectRoot = await resolveGitProjectRoot(cwd);
     this.store.setProjectMode(projectRoot, mode);
+    if (mode === "on") {
+      await this.ensureProjectRegistered(projectRoot);
+    }
     return this.resolveProjectExperimentActivation(projectRoot);
   }
 
