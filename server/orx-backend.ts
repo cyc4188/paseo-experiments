@@ -313,6 +313,39 @@ function mapMetricPoints(value: unknown): MetricPoint[] {
   return points;
 }
 
+function mapMonitorSummaryMetrics(monitor: Record<string, unknown> | null): MetricPoint[] {
+  if (!monitor) return [];
+  const signals = asRecord(monitor.signals);
+  const bindings = asRecord(monitor.bindings);
+  const headline = asRecord(monitor.headline);
+  const stage = asRecord(monitor.stage);
+  const step = asNumber(stage?.done);
+
+  const byKey = new Map<string, MetricPoint>();
+  const addPoint = (key: string, rawValue: unknown): void => {
+    if (!key || key.endsWith(".vs") || key.startsWith("count:")) return;
+    const numeric = asNumber(rawValue);
+    if (numeric === null) return;
+    const spec = asRecord(signals?.[key]);
+    const scale = asNumber(spec?.scale);
+    const value = scale !== null ? numeric * scale : numeric;
+    const unit = asString(spec?.unit);
+    byKey.set(key, { key, value, step, unit });
+  };
+
+  // Put the headline metric first so timeline cards and compact summaries lead with it.
+  const headlineName = asString(headline?.name);
+  if (headlineName) {
+    addPoint(headlineName, headline?.value ?? bindings?.[headlineName]);
+  }
+  if (bindings) {
+    for (const [key, rawValue] of Object.entries(bindings)) {
+      if (!byKey.has(key)) addPoint(key, rawValue);
+    }
+  }
+  return [...byKey.values()];
+}
+
 function mapFlags(value: unknown): FlagSummary[] {
   if (!Array.isArray(value)) return [];
   const flags: FlagSummary[] = [];
@@ -374,8 +407,15 @@ export function mapOrxRunToSnapshot(raw: Record<string, unknown>): BackendRunSna
     backendLabel(kind, host);
 
   const monitor = asRecord(raw.monitor);
-  const rawFlags = raw.flags ?? monitor?.flags;
-  const rawMetrics = raw.metrics ?? monitor?.latest ?? raw.latest;
+  const rawFlags =
+    raw.flags ??
+    monitor?.flags ??
+    (asRecord(monitor?.flag) ? [monitor?.flag] : undefined);
+  const explicitMetrics = raw.metrics ?? monitor?.latest ?? raw.latest;
+  const metrics =
+    explicitMetrics !== undefined
+      ? mapMetricPoints(explicitMetrics)
+      : mapMonitorSummaryMetrics(monitor);
   const cancelling =
     raw.cancelling === true ||
     (raw.cancelRequested === true && !isTerminalPhase(phase));
@@ -419,7 +459,7 @@ export function mapOrxRunToSnapshot(raw: Record<string, unknown>): BackendRunSna
       (phase === "lost" ? asString(monitor?.statusText) : null),
     resultMarkdown:
       asString(raw.resultMarkdown) ?? asString(raw.result_markdown) ?? null,
-    metrics: mapMetricPoints(rawMetrics),
+    metrics,
     flags: mapFlags(rawFlags),
     createdAt,
     startedAt: asNumber(raw.startedAt) ?? asNumber(raw.started_at),

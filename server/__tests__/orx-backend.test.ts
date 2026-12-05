@@ -235,6 +235,46 @@ test("mapOrxRunToSnapshot maps backend, metrics and flags", () => {
   assert.equal(snapshot.resultMarkdown, "## Result");
 });
 
+test("mapOrxRunToSnapshot extracts metrics, scale/units, step, and singular flag from orx monitor summary", () => {
+  const snapshot = mapOrxRunToSnapshot({
+    id: "run-monitor-1",
+    experimentId: "exp-1",
+    projectId: "proj-1",
+    status: "done",
+    command: "bash train.sh",
+    monitor: {
+      stage: { name: "train", done: 30, of: 30, unit: "steps" },
+      headline: { name: "eval_accuracy", label: "Eval Acc", value: 0.75 },
+      bindings: {
+        loss: 0.0417,
+        eval_accuracy: 0.75,
+        step_time: 13.6,
+        "loss.vs": null,
+        "count:oom": 0,
+      },
+      signals: {
+        eval_accuracy: { label: "Eval Acc", unit: "%", scale: 100 },
+        loss: { label: "Train Loss" },
+        step_time: { label: "Step Time", unit: "s" },
+      },
+      flag: {
+        id: "flag-summary-1",
+        state: "open",
+        text: "Loss spiked at step 25.",
+      },
+    },
+  });
+
+  assert.deepEqual(snapshot.metrics, [
+    { key: "eval_accuracy", value: 75, step: 30, unit: "%" },
+    { key: "loss", value: 0.0417, step: 30, unit: null },
+    { key: "step_time", value: 13.6, step: 30, unit: "s" },
+  ]);
+  assert.equal(snapshot.flags.length, 1);
+  assert.equal(snapshot.flags[0]?.id, "flag-summary-1");
+  assert.equal(snapshot.flags[0]?.settled, false);
+});
+
 test("OrxBackend talks to the v2 API with bearer auth and snake_case run args", async () => {
   const server = await mockServer((request, response) => {
     switch (`${request.method} ${request.url.pathname}`) {
