@@ -473,11 +473,11 @@ test('a canceled turn retires pending notices and never revives the agent', (t) 
   })();
 });
 
-test('archiving or closing an agent retires its pending notices', (t) => {
+test('archiving an agent retires pending notices while idle-closing allows persistence wakeup', (t) => {
   const store = memoryStore(t);
   const fake = new FakePaseo();
   fake.seed('agent_1');
-  fake.seed('agent_2');
+  fake.seed('agent_2', { status: 'closed', archivedAt: null });
   const dispatcher = makeDispatcher(store, fake);
 
   const experiment = makeExperiment(store);
@@ -496,12 +496,17 @@ test('archiving or closing an agent retires its pending notices', (t) => {
     dispatcher.onAgentArchived('agent_1');
     dispatcher.onAgentClosed('agent_2');
 
+    // Archived agent has its notices retired and is never woken.
     assert.equal(store.listPendingOutboxForAgent('agent_1').length, 0);
-    assert.equal(store.listPendingOutboxForAgent('agent_2').length, 0);
     assert.equal(store.getAgentState('agent_1')?.archived, true);
-    assert.equal(store.getAgentState('agent_2')?.archived, true);
     assert.equal(fake.sends('agent_1').length, 0);
-    assert.equal(fake.sends('agent_2').length, 0);
+
+    // Idle-closed agent (archivedAt == null) stays unarchived and can be woken via send().
+    assert.equal(store.getAgentState('agent_2')?.archived, false);
+    assert.equal(store.getAgentState('agent_2')?.busy, false);
+    assert.equal(await dispatcher.flushAgent('agent_2'), true);
+    assert.equal(fake.sends('agent_2').length, 1);
+    assert.equal(store.listPendingOutboxForAgent('agent_2').length, 0);
   })();
 });
 
@@ -602,7 +607,7 @@ test('new unsettled flags are enqueued once and deduped across updates', (t) => 
   })();
 });
 
-test('resuming a previously closed agent clears archived state so cards and wakeups deliver', (t) => {
+test('resuming a previously archived agent clears archived state so cards and wakeups deliver', (t) => {
   const store = memoryStore(t);
   const fake = new FakePaseo();
   fake.seed('agent_1');
@@ -612,16 +617,16 @@ test('resuming a previously closed agent clears archived state so cards and wake
   const run = makeRun(store, experiment, 'agent_1', { phase: 'running', updatedAt: 1_000 });
 
   return (async () => {
-    // Closing an idle agent marks it archived in local state.
-    dispatcher.onAgentClosed('agent_1');
+    // Archiving marks an agent archived in local state.
+    dispatcher.onAgentArchived('agent_1');
     assert.equal(store.getAgentState('agent_1')?.archived, true);
 
     // Resuming the persisted agent via open or a new turn must clear archived.
     dispatcher.onAgentOpened('agent_1', 'wks_1');
     assert.equal(store.getAgentState('agent_1')?.archived, false);
 
-    // Even if closed again, starting a new turn must also clear archived.
-    dispatcher.onAgentClosed('agent_1');
+    // Starting a new turn must also clear any stale archived flag.
+    dispatcher.onAgentArchived('agent_1');
     dispatcher.onTurnBefore('agent_1', 'wks_1');
     assert.equal(store.getAgentState('agent_1')?.archived, false);
     assert.equal(store.getAgentState('agent_1')?.busy, true);

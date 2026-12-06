@@ -4,9 +4,12 @@ import type {
   PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { Platform } from "react-native";
 import { ComputeScreen } from "./client/ComputeScreen";
 import { registerComposerPills } from "./client/ComposerPill";
 import { ExperimentsPanel } from "./client/ExperimentsPanel";
+import { ExperimentsScreen } from "./client/ExperimentsScreen";
+import { registerHeaderButtons } from "./client/HeaderButtons";
 import { RunTimelineCard } from "./client/RunTimelineCard";
 import { SettingsScreen } from "./client/SettingsScreen";
 import { WorkspaceBadge } from "./client/WorkspaceBadge";
@@ -22,6 +25,17 @@ import {
   RUN_TIMELINE_VERSION,
   RunTimelineCardDataSchema,
 } from "./shared/types";
+
+function ExperimentsSidebarItem(props: PluginSidebarItemProps) {
+  const { currentScreen, openScreen } = props;
+  return (
+    <SidebarRow
+      icon="FlaskConical"
+      active={currentScreen?.screenId === "experiments"}
+      onPress={() => openScreen({ screenId: "experiments" })}
+    />
+  );
+}
 
 function ComputeSidebarItem(props: PluginSidebarItemProps) {
   const { currentScreen, openScreen } = props;
@@ -70,6 +84,7 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(registerComposerPills(client));
+  cleanups.push(registerHeaderButtons(client));
 
   cleanups.push(client.addAttachmentSource(experimentRunAttachmentSource));
 
@@ -79,7 +94,14 @@ export default function contribute(client: PluginClientContext) {
       description: "Manage experiments, project mode, and active runs",
       argumentHint: "[open|status|on|off|auto|cancel <runId>|compute]",
       context: "agent",
-      onSubmit: async ({ args, agent, openPanel, openScreen, rpc }) => {
+      onSubmit: async ({ args, agent, workspace, openPanel, openScreen, rpc }) => {
+        const openExperimentsView = () => {
+          if (Platform.OS === "ios" || Platform.OS === "android") {
+            openScreen({ screenId: "experiments", params: { workspaceId: workspace.id } });
+            return;
+          }
+          openPanel("experiments");
+        };
         const trimmed = args.trim();
         const [verb = "", ...rest] = trimmed.length > 0 ? trimmed.split(/\s+/) : [];
 
@@ -96,7 +118,7 @@ export default function contribute(client: PluginClientContext) {
           } catch {
             // The panel surfaces the project mode state.
           }
-          openPanel("experiments");
+          openExperimentsView();
           return;
         }
 
@@ -114,7 +136,7 @@ export default function contribute(client: PluginClientContext) {
               // The panel surfaces the run state and any cancellation error.
             }
           }
-          openPanel("experiments");
+          openExperimentsView();
           return;
         }
 
@@ -124,11 +146,11 @@ export default function contribute(client: PluginClientContext) {
           } catch {
             // Open the panel regardless; it renders its own error state.
           }
-          openPanel("experiments");
+          openExperimentsView();
           return;
         }
 
-        openPanel("experiments");
+        openExperimentsView();
       },
     }),
   );
@@ -173,9 +195,25 @@ export default function contribute(client: PluginClientContext) {
 
   cleanups.push(
     client.addScreen({
+      id: "experiments",
+      title: "Experiments",
+      Component: ExperimentsScreen,
+    }),
+  );
+
+  cleanups.push(
+    client.addScreen({
       id: "compute",
       title: "Compute",
       Component: ComputeScreen,
+    }),
+  );
+
+  cleanups.push(
+    client.addSidebarFooterItem({
+      id: "experiments",
+      title: "Experiments",
+      Component: ExperimentsSidebarItem,
     }),
   );
 

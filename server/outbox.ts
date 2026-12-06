@@ -379,8 +379,14 @@ export class OutboxDispatcher {
     this.store.markAgentArchived(agentId);
   }
 
+  /**
+   * Paseo closes idle agent runtimes (e.g. after inactivity or daemon restart)
+   * while keeping their persisted sessions intact (`archivedAt == null`).
+   * Clear `busy` without marking archived so long/overnight experiment completions
+   * can still wake and resume the agent automatically via `handle.send()`.
+   */
   onAgentClosed(agentId: string): void {
-    this.store.markAgentArchived(agentId);
+    this.store.setAgentBusy(agentId, false);
   }
 
   /**
@@ -419,13 +425,14 @@ export class OutboxDispatcher {
     const handle = this.paseo.agents.ref(agentId);
 
     // Reconcile with the daemon before sending: local busy tracking can be stale.
+    // Note: an idle-suspended agent reports `status === 'closed'` with `archivedAt == null`
+    // and Paseo automatically resumes it from persistence on `handle.send()`.
     try {
       const snapshot = await handle.refresh();
       if (
         snapshot === null ||
         !snapshot.agent ||
-        snapshot.agent.archivedAt != null ||
-        snapshot.agent.status === 'closed'
+        snapshot.agent.archivedAt != null
       ) {
         this.store.markAgentArchived(agentId);
         return false;

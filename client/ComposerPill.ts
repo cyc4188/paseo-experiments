@@ -1,5 +1,6 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import type { PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import { Platform } from "react-native";
 import { agentSummaryRpc, runsEventsSubscription } from "../shared/contracts";
 import { formatActiveCounts } from "./format";
 
@@ -66,6 +67,10 @@ export function registerComposerPills(client: PluginClientContext): () => void {
         behavior: {
           kind: "action",
           onPress: () => {
+            if (Platform.OS === "ios" || Platform.OS === "android") {
+              client.openScreen({ screenId: "experiments", params: { workspaceId } });
+              return;
+            }
             client.openPanel("experiments", { workspaceId, agentId: agent.id });
           },
         },
