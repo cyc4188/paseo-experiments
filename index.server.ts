@@ -48,14 +48,6 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   const settingsHandle = server.registerSettings(experimentsSettings);
 
   let settings: ExperimentsSettings = { ...DEFAULT_EXPERIMENTS_SETTINGS };
-  const applySettings = (state: Awaited<ReturnType<typeof settingsHandle.read>>): void => {
-    if (state.status === "ready") settings = state.values;
-  };
-  void settingsHandle.read().then(applySettings).catch(() => undefined);
-  const unsubscribeSettings = settingsHandle.subscribe((state) => {
-    applySettings(state);
-  });
-
   const getSettings = (): ExperimentsSettings => settings;
 
   const store = new ExperimentStore(resolveDefaultDbPath());
@@ -67,6 +59,25 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     outbox,
     getSettings,
   });
+
+  const applySettings = (state: Awaited<ReturnType<typeof settingsHandle.read>>): void => {
+    if (state.status !== "ready") return;
+    const previousAutoWakeup = settings.autoWakeup;
+    settings = state.values;
+    if (!previousAutoWakeup && settings.autoWakeup) {
+      void outbox.flushAllPending().catch(() => undefined);
+    }
+  };
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    applySettings(state);
+  });
+  void settingsHandle
+    .read()
+    .then(applySettings)
+    .catch(() => undefined)
+    .finally(() => {
+      service.resumeBackgroundTracking();
+    });
   const agentTools = createExperimentTools(service);
 
   // -------------------------------------------------------------------------

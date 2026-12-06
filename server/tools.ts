@@ -111,6 +111,14 @@ async function guarded(
 }
 
 export function createExperimentTools(service: ExperimentsService): AgentToolDefinition[] {
+  const runGuarded = (
+    context: AgentToolContext | undefined,
+    fn: () => Promise<AgentToolResult>,
+  ): Promise<AgentToolResult> => {
+    if (context?.paseo) service.attachPaseo(context.paseo);
+    return guarded(fn);
+  };
+
   const expCreate = defineAgentTool({
     name: "exp_create",
     title: "Create experiment",
@@ -125,7 +133,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       projectRoot: z.string().optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const projectRoot = await resolveGitProjectRoot(
           input.projectRoot ?? context.agent.cwd,
         );
@@ -187,7 +195,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       force: z.boolean().optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const run = await service.launchRun({
           ...input,
           workspaceId: context.agent.workspaceId ?? undefined,
@@ -218,7 +226,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       includeArchived: z.boolean().optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         if (input.runId) {
           const result = await service.getRun(input.runId, context.agent.id);
           return {
@@ -297,7 +305,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       tailBytes: z.number().int().positive().max(1024 * 1024).optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const result = await service.readLogs(input, context.agent.id);
         const header = `Logs for ${input.runId} (bytes ${result.start}-${result.end}${
           result.totalBytes == null ? "" : ` of ${result.totalBytes}`
@@ -318,7 +326,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       reason: z.string().optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const run = await service.cancelRun({
           runId: input.runId,
           reason: input.reason,
@@ -343,7 +351,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       reason: z.string().optional(),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const current = await service.getRun(input.runId, context.agent.id);
         const targets = input.flagId
           ? current.run.flags.filter((flag) => flag.id === input.flagId)
@@ -383,7 +391,7 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
       runId: z.string().min(1),
     }),
     execute: (input, context) =>
-      guarded(async () => {
+      runGuarded(context, async () => {
         const run = await service.subscribeRunToAgent(input.runId, context.agent.id);
         return {
           text: `This agent is now subscribed to run ${run.id}. It will receive the timeline card now and a wakeup when the run reaches a terminal phase.`,
@@ -400,8 +408,8 @@ export function createExperimentTools(service: ExperimentsService): AgentToolDef
     input: z.object({
       topic: z.enum(["metrics", "tree", "compute", "all"]),
     }),
-    execute: (input) =>
-      guarded(async () => {
+    execute: (input, context) =>
+      runGuarded(context, async () => {
         const text =
           input.topic === "all"
             ? [

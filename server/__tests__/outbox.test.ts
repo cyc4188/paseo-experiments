@@ -641,3 +641,221 @@ test('resuming a previously archived agent clears archived state so cards and wa
     assert.equal(store.listPendingOutboxForAgent('agent_1').length, 0);
   })();
 });
+
+test('recoverMissedTerminalNotices enqueues missed runs, defers cards until attachPaseo, and is idempotent', (t) => {
+  const store = memoryStore(t);
+  const dispatcher = makeDispatcher(store, null);
+
+  const experiment = makeExperiment(store, 'SuperMimic H100');
+  const run = makeRun(store, experiment, 'agent_1', {
+    phase: 'done',
+    exitCode: 0,
+    metrics: [{ key: 'wm_loss', value: 0.0275, step: 600, unit: null }],
+    endedAt: 3_000,
+    updatedAt: 3_000,
+  });
+
+  return (async () => {
+    const recovered = await dispatcher.recoverMissedTerminalNotices();
+    assert.equal(recovered, 1);
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 1);
+
+    // Repeating recovery must not enqueue duplicates.
+    const secondPass = await dispatcher.recoverMissedTerminalNotices();
+    assert.equal(secondPass, 0);
+
+    const fake = new FakePaseo();
+    fake.seed('agent_1');
+    dispatcher.attachPaseo(fake.asApi());
+
+    await waitFor(
+      () => fake.sends('agent_1').length === 1 && fake.appends('agent_1').length === 1,
+      'recovered wakeup and deferred timeline card',
+    );
+    assert.equal(fake.appends('agent_1')[0]?.data.phase, 'done');
+    assert.match(fake.sends('agent_1')[0]?.text ?? '', new RegExp(run.id));
+    assert.match(fake.sends('agent_1')[0]?.text ?? '', /wm_loss=0\.0275/);
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 0);
+
+    // After delivery, recovery remains a no-op.
+    assert.equal(await dispatcher.recoverMissedTerminalNotices(), 0);
+  })();
+});
+
+test('repeated attachPaseo calls do not bypass retry backoff or exhaust send attempts', (t) => {
+  const store = memoryStore(t);
+  let sendCalls = 0;
+  const fake = new FakePaseo();
+  fake.seed('agent_1');
+  const originalRef = fake.agents.ref.bind(fake.agents);
+  const failingPaseo = {
+    agents: {
+      ref: (agentId: string) => {
+        const handle = originalRef(agentId);
+        return {
+          ...handle,
+          send: async () => {
+            sendCalls += 1;
+            throw new Error('temporary transport error');
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const dispatcher = new OutboxDispatcher({
+    store,
+    getSettings: () => settings(),
+    retryIntervalMs: 60_000,
+  });
+  t.after(() => dispatcher.dispose());
+
+  const experiment = makeExperiment(store, 'Retry backoff');
+  const run = makeRun(store, experiment, 'agent_1', {
+    phase: 'done',
+    exitCode: 0,
+    endedAt: 2_000,
+    updatedAt: 2_000,
+  });
+
+  return (async () => {
+    await dispatcher.handleRunUpdate(null, run, experiment);
+    // First attach triggers one send attempt; repeated RPC attachPaseo calls must not spam retries.
+    for (let i = 0; i < 6; i += 1) {
+      dispatcher.attachPaseo(failingPaseo);
+    }
+    await settle(10);
+
+    assert.equal(sendCalls, 1);
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 1);
+  })();
+});
+
+test('first attachPaseo projects timeline cards for pre-existing pending outbox runs after double reload', (t) => {
+  const store = memoryStore(t);
+  const experiment = makeExperiment(store, 'Double reload');
+  const run = makeRun(store, experiment, 'agent_1', {
+    phase: 'done',
+    exitCode: 0,
+    endedAt: 3_000,
+    updatedAt: 3_000,
+  });
+
+  // Simulate a prior plugin instance that already enqueued the pending outbox row
+  // before reloading again prior to any attachPaseo.
+  store.enqueueNotice({
+    runId: run.id,
+    agentId: 'agent_1',
+    dedupeKey: 'terminal:done',
+    kind: 'terminal',
+    payload: { phase: 'done', exitCode: 0 },
+  });
+
+  const dispatcher = makeDispatcher(store, null);
+  const order: string[] = [];
+  const fake = new FakePaseo();
+  fake.seed('agent_1');
+  const originalRef = fake.agents.ref.bind(fake.agents);
+  const trackingPaseo = {
+    agents: {
+      ref: (agentId: string) => {
+        const handle = originalRef(agentId);
+        return {
+          refresh: handle.refresh,
+          send: async (text: string, options?: { messageId?: string }) => {
+            order.push('send');
+            await handle.send(text, options);
+          },
+          timeline: {
+            append: async (item: FakeAppend) => {
+              order.push('append');
+              return handle.timeline.append(item);
+            },
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  return (async () => {
+    dispatcher.attachPaseo(trackingPaseo);
+    await waitFor(
+      () => fake.appends('agent_1').length === 1 && fake.sends('agent_1').length === 1,
+      'card projection before wakeup on first attach',
+    );
+    assert.deepEqual(order, ['append', 'send']);
+    assert.equal(fake.appends('agent_1')[0]?.data.phase, 'done');
+  })();
+});
+
+test('handleRunUpdate persists terminal and flag notices before timeline RPC so concurrent recovery cannot duplicate wakeups', (t) => {
+  const store = memoryStore(t);
+  const fake = new FakePaseo();
+  fake.seed('agent_1');
+  let releaseAppend!: () => void;
+  const appendEntered = new Promise<void>((resolve) => {
+    const originalRef = fake.agents.ref.bind(fake.agents);
+    fake.agents.ref = (agentId: string) => {
+      const handle = originalRef(agentId);
+      return {
+        ...handle,
+        timeline: {
+          append: async (item: FakeAppend) => {
+            resolve();
+            await new Promise<void>((done) => {
+              releaseAppend = done;
+            });
+            return handle.timeline.append(item);
+          },
+        },
+      };
+    };
+  });
+
+  const dispatcher = makeDispatcher(store, fake);
+  const experiment = makeExperiment(store, 'Atomic outbox');
+  const running = makeRun(store, experiment, 'agent_1', {
+    orxRunId: 'orx_atomic',
+    phase: 'running',
+    updatedAt: 1_000,
+  });
+  const finished = withRun(running, {
+    phase: 'done',
+    exitCode: 0,
+    endedAt: 2_000,
+    updatedAt: 2_000,
+    flags: [
+      { id: 'f_1', severity: 'info', title: 'Stall', summary: 'stalled', settled: false },
+    ],
+  });
+
+  return (async () => {
+    // Update DB to done to mirror applyRunSnapshot calling handleRunUpdate right after upsert.
+    store.createRun({
+      id: running.id,
+      orxRunId: 'orx_atomic',
+      experimentId: experiment.id,
+      projectRoot: experiment.projectRoot,
+      launchedByAgentId: 'agent_1',
+      command: running.command,
+      phase: 'done',
+      exitCode: 0,
+      endedAt: 2_000,
+      updatedAt: 2_000,
+      flags: finished.flags,
+    });
+    const updatePromise = dispatcher.handleRunUpdate(running, finished, experiment);
+    await appendEntered;
+
+    // While timeline.append is suspended, outbox must already hold both terminal and flag notices,
+    // and concurrent recovery must find zero unnotified subscriptions.
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 2);
+    assert.equal(await dispatcher.recoverMissedTerminalNotices(), 0);
+
+    releaseAppend();
+    await updatePromise;
+    await waitFor(() => fake.sends('agent_1').length === 1, 'single merged wakeup');
+    await settle();
+    assert.equal(fake.sends('agent_1').length, 1);
+  })();
+});

@@ -234,6 +234,18 @@ export function formatWakeupMessage(notices: OutboxRecord[], store: ExperimentSt
   return lines.join('\n');
 }
 
+function buildTerminalNoticePayload(run: RunRecord) {
+  return {
+    phase: run.phase,
+    exitCode: run.exitCode ?? null,
+    backendKind: run.backendKind,
+    backendLabel: run.backendLabel,
+    host: run.host ?? null,
+    metrics: run.metrics.slice(0, MAX_METRICS),
+    flags: run.flags.filter((flag) => !flag.settled),
+  };
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   try {
@@ -258,6 +270,8 @@ export class OutboxDispatcher {
   private readonly agentLocks = new Map<string, Promise<void>>();
   private readonly failureAttempts = new Map<number, number>();
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deferredTimelineRunIds = new Set<string>();
+  private readonly activeBusyAgents = new Set<string>();
 
   constructor(options: OutboxDispatcherOptions) {
     this.store = options.store;
@@ -268,13 +282,55 @@ export class OutboxDispatcher {
 
   /** Cache the process-level Paseo client and recover any pending notices. */
   attachPaseo(paseo: PaseoApi): void {
+    if (this.disposed) return;
+    const firstAttach = this.paseo === null;
     this.paseo = paseo as unknown as PaseoAgentClient;
-    void this.flushAllPending();
+    if (firstAttach) {
+      for (const runId of this.store.listRunIdsWithPendingOutbox()) {
+        this.deferredTimelineRunIds.add(runId);
+      }
+    }
+    if (firstAttach || this.deferredTimelineRunIds.size > 0) {
+      void this.flushDeferredTimelineProjections()
+        .then(() => this.flushAllPending())
+        .catch((error) => {
+          this.logger?.warn?.('paseo-experiments: attachPaseo recovery flush failed', error);
+        });
+    }
+  }
+
+  /**
+   * Clear stale `busy = 1` rows left in SQLite from a previous plugin process
+   * lifetime while preserving turns already observed in this process.
+   */
+  clearStaleBusyAgents(): void {
+    if (this.disposed) return;
+    this.store.resetAgentBusyExcept([...this.activeBusyAgents]);
+  }
+
+  private async flushDeferredTimelineProjections(): Promise<void> {
+    if (!this.paseo || this.disposed || this.deferredTimelineRunIds.size === 0) return;
+    const runIds = [...this.deferredTimelineRunIds];
+    this.deferredTimelineRunIds.clear();
+    for (const runId of runIds) {
+      if (this.disposed || !this.paseo) break;
+      const run = this.store.getRun(runId);
+      if (!run) continue;
+      const experiment = this.store.getExperiment(run.experimentId);
+      await this.projectRunToTimelines(run, experiment);
+    }
   }
 
   async projectRunToTimelines(run: RunRecord, experiment: ExperimentRecord | null): Promise<void> {
-    if (!this.paseo || this.disposed) return;
+    if (this.disposed) return;
+    if (!this.paseo) {
+      if (this.store.getRunSubscribers(run.id).length > 0) {
+        this.deferredTimelineRunIds.add(run.id);
+      }
+      return;
+    }
 
+    this.deferredTimelineRunIds.delete(run.id);
     const data = buildTimelineCardData(run, experiment);
     for (const agentId of this.store.getRunSubscribers(run.id)) {
       if (this.store.getAgentState(agentId)?.archived === true) continue;
@@ -301,23 +357,18 @@ export class OutboxDispatcher {
     next: RunRecord,
     experiment: ExperimentRecord | null,
   ): Promise<void> {
-    await this.projectRunToTimelines(next, experiment);
+    if (this.disposed) return;
 
     const subscribers = this.store.getRunSubscribers(next.id);
     const agentsToFlush = new Set<string>();
 
+    // Persist outbox notices synchronously BEFORE awaiting external timeline RPCs
+    // so crashes/reloads or concurrent recovery passes never observe a terminal run
+    // without its corresponding outbox rows or split terminal+flag wakeups.
     const terminalTransition =
       isTerminalPhase(next.phase) && (!previous || !isTerminalPhase(previous.phase));
     if (terminalTransition) {
-      const payload = {
-        phase: next.phase,
-        exitCode: next.exitCode ?? null,
-        backendKind: next.backendKind,
-        backendLabel: next.backendLabel,
-        host: next.host ?? null,
-        metrics: next.metrics.slice(0, MAX_METRICS),
-        flags: next.flags.filter((flag) => !flag.settled),
-      };
+      const payload = buildTerminalNoticePayload(next);
       for (const agentId of subscribers) {
         const result = this.store.enqueueNotice({
           runId: next.id,
@@ -351,6 +402,9 @@ export class OutboxDispatcher {
       }
     }
 
+    await this.projectRunToTimelines(next, experiment);
+    if (this.disposed || !this.paseo) return;
+
     for (const agentId of agentsToFlush) {
       void this.flushAgent(agentId);
     }
@@ -361,11 +415,13 @@ export class OutboxDispatcher {
   }
 
   onTurnBefore(agentId: string, workspaceId?: string | null): void {
+    this.activeBusyAgents.add(agentId);
     this.store.markAgentActive(agentId, workspaceId ?? undefined);
     this.store.setAgentBusy(agentId, true, workspaceId ?? undefined);
   }
 
   async onTurnAfter(agentId: string, outcome: PluginTurnOutcome): Promise<void> {
+    this.activeBusyAgents.delete(agentId);
     this.store.setAgentBusy(agentId, false);
     if (outcome.kind === 'canceled') {
       // Respect the user's stop: retire, never resurrect the agent.
@@ -376,6 +432,7 @@ export class OutboxDispatcher {
   }
 
   onAgentArchived(agentId: string): void {
+    this.activeBusyAgents.delete(agentId);
     this.store.markAgentArchived(agentId);
   }
 
@@ -386,6 +443,7 @@ export class OutboxDispatcher {
    * can still wake and resume the agent automatically via `handle.send()`.
    */
   onAgentClosed(agentId: string): void {
+    this.activeBusyAgents.delete(agentId);
     this.store.setAgentBusy(agentId, false);
   }
 
@@ -490,9 +548,55 @@ export class OutboxDispatcher {
     this.retryTimers.set(agentId, timer);
   }
 
+  /**
+   * Enqueue missing terminal notices for subscribed runs that are already in a
+   * terminal phase in SQLite without a recorded outbox entry or read receipt.
+   */
+  async recoverMissedTerminalNotices(): Promise<number> {
+    if (this.disposed) return 0;
+    const missed = this.store.listUnnotifiedTerminalSubscriptions();
+    if (missed.length === 0) return 0;
+
+    const runsById = new Map<string, RunRecord>();
+    const agentsToFlush = new Set<string>();
+    let enqueued = 0;
+
+    for (const { run, agentId } of missed) {
+      runsById.set(run.id, run);
+      const result = this.store.enqueueNotice({
+        runId: run.id,
+        agentId,
+        dedupeKey: `terminal:${run.phase}`,
+        kind: 'terminal',
+        payload: buildTerminalNoticePayload(run),
+      });
+      if (result.inserted) {
+        enqueued += 1;
+        agentsToFlush.add(agentId);
+      }
+    }
+
+    for (const run of runsById.values()) {
+      const experiment = this.store.getExperiment(run.experimentId);
+      await this.projectRunToTimelines(run, experiment);
+    }
+
+    if (this.disposed || !this.paseo) return enqueued;
+
+    for (const agentId of agentsToFlush) {
+      void this.flushAgent(agentId);
+    }
+    return enqueued;
+  }
+
   async flushAllPending(): Promise<void> {
+    if (this.disposed) return;
     const agents = this.store.listAgentsWithPendingOutbox();
-    await Promise.all(agents.map((agentId) => this.flushAgent(agentId)));
+    await Promise.all(
+      agents
+        .filter((agentId) => !this.retryTimers.has(agentId))
+        .map((agentId) => this.flushAgent(agentId)),
+    );
   }
 
   dispose(): void {
@@ -501,5 +605,7 @@ export class OutboxDispatcher {
     this.retryTimers.clear();
     this.agentLocks.clear();
     this.failureAttempts.clear();
+    this.deferredTimelineRunIds.clear();
+    this.activeBusyAgents.clear();
   }
 }

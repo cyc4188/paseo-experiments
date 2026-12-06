@@ -1700,7 +1700,6 @@ export class OrxBackend implements RunBackend {
 
     let backoff = 500;
     let disconnected = false;
-    let connectedOnce = false;
 
     try {
       while (!controller.signal.aborted) {
@@ -1720,10 +1719,9 @@ export class OrxBackend implements RunBackend {
           if (!response.ok || !response.body) {
             throw new OrxHttpError(response.status, await response.text());
           }
-          if (connectedOnce && disconnected) {
+          if (disconnected) {
             onEvent({ type: "reconnected" });
           }
-          connectedOnce = true;
           disconnected = false;
           backoff = 500;
           await this.consumeEventStream(response.body, onEvent, controller.signal);
@@ -1826,7 +1824,9 @@ export class OrxBackend implements RunBackend {
 
     const runId = asString(payload.id) ?? asString(payload.runId) ?? asString(payload.orxRunId);
     const eventKind = asString(payload.event) ?? frame.event;
-    const mapped = runId ? mapOrxRunToSnapshot(payload) : null;
+    const hasRunSnapshotFields =
+      asString(payload.status) !== null || asString(payload.phase) !== null;
+    const mapped = runId && hasRunSnapshotFields ? mapOrxRunToSnapshot(payload) : null;
 
     if (
       frame.event === "log_grew" ||

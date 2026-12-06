@@ -904,6 +904,15 @@ export class ExperimentStore {
   upsertRunFromBackend(snapshot: BackendRunSnapshot, extras: UpsertRunExtras = {}): RunRecord {
     const existing = this.getRunByOrxId(snapshot.orxRunId);
     if (existing) {
+      const existingRank = this.phaseRank(existing.phase);
+      const incomingRank = this.phaseRank(snapshot.phase);
+      const isStalePhaseRegression =
+        incomingRank < existingRank && snapshot.updatedAt <= existing.updatedAt;
+      const isStaleSamePhase =
+        incomingRank === existingRank && snapshot.updatedAt < existing.updatedAt;
+      if (isStalePhaseRegression || isStaleSamePhase) {
+        return existing;
+      }
       const experimentId = extras.experimentId ?? existing.experimentId;
       const projectRoot = extras.projectRoot ?? existing.projectRoot;
       const workspaceId = extras.workspaceId !== undefined ? extras.workspaceId : (existing.workspaceId ?? null);
@@ -1024,6 +1033,38 @@ export class ExperimentStore {
       )
       .all() as unknown as RunRow[];
     return rows.map(mapRun);
+  }
+
+  /**
+   * Find subscribed runs that have already reached a terminal phase without either
+   * being read by the subscriber or having any terminal notice recorded in the outbox.
+   * Used to recover from crashes, reloads, or legacy sync paths that updated `runs`
+   * before enqueueing the wakeup notice.
+   */
+  listUnnotifiedTerminalSubscriptions(): Array<{ run: RunRecord; agentId: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT r.*, s.agent_id AS subscriber_agent_id
+         FROM run_subscriptions s
+         JOIN runs r ON r.id = s.run_id
+         LEFT JOIN agent_state a ON a.agent_id = s.agent_id
+         WHERE r.phase IN ('done', 'failed', 'cancelled', 'lost')
+           AND s.read_terminal_at IS NULL
+           AND COALESCE(a.archived, 0) = 0
+           AND COALESCE(a.stopped_by_user, 0) = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM outbox o
+             WHERE o.run_id = s.run_id
+               AND o.agent_id = s.agent_id
+               AND o.kind = 'terminal'
+           )
+         ORDER BY COALESCE(r.ended_at, r.updated_at) ASC, s.created_at ASC, s.agent_id ASC`,
+      )
+      .all() as unknown as Array<RunRow & { subscriber_agent_id: string }>;
+    return rows.map((row) => ({
+      run: mapRun(row),
+      agentId: row.subscriber_agent_id,
+    }));
   }
 
   subscribeAgentToRun(runId: string, agentId: string): void {
@@ -1453,6 +1494,13 @@ export class ExperimentStore {
     return rows.map((row) => row.agent_id);
   }
 
+  listRunIdsWithPendingOutbox(): string[] {
+    const rows = this.db
+      .prepare(`SELECT DISTINCT run_id FROM outbox WHERE status = 'pending' ORDER BY run_id ASC`)
+      .all() as unknown as Array<{ run_id: string }>;
+    return rows.map((row) => row.run_id);
+  }
+
   markOutboxSent(ids: number[]): void {
     if (ids.length === 0) return;
     const placeholders = ids.map(() => '?').join(', ');
@@ -1512,6 +1560,29 @@ export class ExperimentStore {
            updated_at = excluded.updated_at`,
       )
       .run(agentId, nullable(workspaceId), busy ? 1 : 0, ts);
+  }
+
+  /**
+   * Clear stale `busy = 1` flags left over in SQLite from a previous plugin
+   * process lifetime (e.g. a reload/crash that missed `agent.turn.after`),
+   * preserving any agents already observed as busy in the current process.
+   */
+  resetAgentBusyExcept(keepBusyAgentIds: readonly string[] = []): void {
+    const ts = now();
+    if (keepBusyAgentIds.length === 0) {
+      this.db
+        .prepare('UPDATE agent_state SET busy = 0, updated_at = ? WHERE busy = 1')
+        .run(ts);
+      return;
+    }
+    const placeholders = keepBusyAgentIds.map(() => '?').join(', ');
+    this.db
+      .prepare(
+        `UPDATE agent_state
+         SET busy = 0, updated_at = ?
+         WHERE busy = 1 AND agent_id NOT IN (${placeholders})`,
+      )
+      .run(ts, ...keepBusyAgentIds);
   }
 
   /**

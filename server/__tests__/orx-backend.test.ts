@@ -1009,3 +1009,56 @@ test("OrxBackend compute settings API manages overview, default, SSH hosts, Slur
     await server.close();
   }
 });
+
+test("OrxBackend.subscribeEvents does not synthesize snapshots for partial log_grew frames and emits reconnected after initial failure", async () => {
+  let attempts = 0;
+  const server = await mockServer((request, response) => {
+    if (request.url.pathname !== "/api/v2/events") {
+      return json(response, { error: "unexpected" }, 500);
+    }
+    attempts += 1;
+    if (attempts === 1) {
+      return json(response, { error: "starting up" }, 503);
+    }
+    response.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+    response.write(`event: log_grew\ndata: ${JSON.stringify({ id: "run-1", len: 256 })}\n\n`);
+  });
+
+  const controller = new AbortController();
+  const seen: Array<{ type: string; hasSnapshot: boolean }> = [];
+  const backend = new OrxBackend({}, { baseUrl: server.url, token: "test-token" });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("SSE test timed out")), 5_000);
+      backend
+        .subscribeEvents(
+          (event) => {
+            seen.push({ type: event.type, hasSnapshot: event.snapshot !== undefined });
+            if (event.type === "log_grew") controller.abort();
+          },
+          controller.signal,
+        )
+        .then(() => {
+          clearTimeout(timer);
+          resolve();
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+    });
+
+    assert.deepEqual(seen, [
+      { type: "disconnected", hasSnapshot: false },
+      { type: "reconnected", hasSnapshot: false },
+      { type: "log_grew", hasSnapshot: false },
+    ]);
+  } finally {
+    await server.close();
+  }
+});

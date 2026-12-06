@@ -619,3 +619,220 @@ test('getExperimentsOverview surfaces active runs and experiment projects while 
   assert.equal(overview.projects[0]?.runningCount, 1);
   assert.equal(overview.projects[1]?.latestRun?.metrics[0]?.value, 0.42);
 });
+
+test('listUnnotifiedTerminalSubscriptions finds only unread unnotified active-agent terminal runs', (t) => {
+  const store = memoryStore(t);
+  const exp = store.createExperiment({
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_1',
+    title: 'SuperMimic',
+    runCommand: 'bash train.sh',
+  });
+
+  const missed = store.createRun({
+    experimentId: exp.id,
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_1',
+    launchedByAgentId: 'agent_missed',
+    command: 'bash train.sh',
+    phase: 'done',
+    exitCode: 0,
+    endedAt: 2_000,
+    updatedAt: 2_000,
+  });
+
+  // Still running -> excluded.
+  store.createRun({
+    experimentId: exp.id,
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_1',
+    launchedByAgentId: 'agent_running',
+    command: 'bash train.sh',
+    phase: 'running',
+    updatedAt: 2_100,
+  });
+
+  // Already read -> excluded.
+  const readRun = store.createRun({
+    experimentId: exp.id,
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_1',
+    launchedByAgentId: 'agent_read',
+    command: 'bash train.sh',
+    phase: 'done',
+    endedAt: 2_200,
+    updatedAt: 2_200,
+  });
+  store.markRunReadByAgent(readRun.id, 'agent_read');
+
+  // Already has a terminal outbox row -> excluded.
+  const sentRun = store.createRun({
+    experimentId: exp.id,
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_1',
+    launchedByAgentId: 'agent_sent',
+    command: 'bash train.sh',
+    phase: 'done',
+    endedAt: 2_300,
+    updatedAt: 2_300,
+  });
+  const enqueued = store.enqueueNotice({
+    runId: sentRun.id,
+    agentId: 'agent_sent',
+    dedupeKey: 'terminal:done',
+    kind: 'terminal',
+    payload: { phase: 'done' },
+  });
+  store.markOutboxSent([enqueued.id!]);
+
+  // Archived and stopped agents -> excluded.
+  store.subscribeAgentToRun(missed.id, 'agent_archived');
+  store.markAgentArchived('agent_archived');
+  store.subscribeAgentToRun(missed.id, 'agent_stopped');
+  store.markAgentStoppedByUser('agent_stopped', true);
+
+  const results = store.listUnnotifiedTerminalSubscriptions();
+  assert.deepEqual(
+    results.map((entry) => ({ runId: entry.run.id, agentId: entry.agentId })),
+    [{ runId: missed.id, agentId: 'agent_missed' }],
+  );
+});
+
+test('upsertRunFromBackend ignores stale non-terminal snapshots for already-terminal runs', (t) => {
+  const store = memoryStore(t);
+  store.createExperiment({
+    orxExperimentId: 'orx_exp_1',
+    orxProjectId: 'orx_project_1',
+    projectRoot: '/repo',
+    title: 'Terminal guard',
+    runCommand: 'python train.py',
+  });
+
+  const finished = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_done',
+      phase: 'done',
+      exitCode: 0,
+      endedAt: 5_000,
+      updatedAt: 5_000,
+    }),
+    { launchedByAgentId: 'agent_1' },
+  );
+  assert.equal(finished.phase, 'done');
+
+  const stale = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_done',
+      phase: 'running',
+      exitCode: null,
+      endedAt: null,
+      updatedAt: 4_500,
+    }),
+  );
+  assert.equal(stale.phase, 'done');
+  assert.equal(stale.exitCode, 0);
+  assert.equal(store.getRun(finished.id)?.phase, 'done');
+
+  // Post-terminal metrics arriving later update the terminal record, while an older done snapshot cannot wipe them.
+  const enriched = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_done',
+      phase: 'done',
+      exitCode: 0,
+      metrics: [{ key: 'wm_loss', value: 0.02, step: 600, unit: null }],
+      resultMarkdown: 'Final summary',
+      endedAt: 5_000,
+      updatedAt: 5_500,
+    }),
+  );
+  assert.equal(enriched.metrics.length, 1);
+  assert.equal(enriched.resultMarkdown, 'Final summary');
+
+  const olderDone = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_done',
+      phase: 'done',
+      exitCode: 0,
+      metrics: [],
+      resultMarkdown: null,
+      endedAt: 5_000,
+      updatedAt: 5_000,
+    }),
+  );
+  assert.equal(olderDone.metrics.length, 1);
+  assert.equal(olderDone.resultMarkdown, 'Final summary');
+
+  // Active runs ignore older same-phase or phase-regressing snapshots, while still accepting terminal transitions under clock skew.
+  const running = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_active',
+      phase: 'running',
+      metrics: [{ key: 'loss', value: 0.4, step: 10, unit: null }],
+      updatedAt: 6_000,
+    }),
+    { launchedByAgentId: 'agent_1' },
+  );
+  const regressedPhase = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_active',
+      phase: 'starting',
+      metrics: [],
+      updatedAt: 6_000,
+    }),
+  );
+  assert.equal(regressedPhase.phase, 'running');
+  assert.equal(regressedPhase.metrics.length, 1);
+
+  const olderRunning = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_active',
+      phase: 'running',
+      metrics: [],
+      updatedAt: 5_500,
+    }),
+  );
+  assert.equal(olderRunning.metrics.length, 1);
+
+  const skewedTerminal = store.upsertRunFromBackend(
+    snapshot({
+      orxRunId: 'orx_run_active',
+      phase: 'done',
+      exitCode: 0,
+      endedAt: 5_900,
+      updatedAt: 5_900,
+    }),
+  );
+  assert.equal(skewedTerminal.id, running.id);
+  assert.equal(skewedTerminal.phase, 'done');
+});
+
+test('resetAgentBusyExcept clears stale busy rows while preserving active agents and pending outbox run listing works', (t) => {
+  const store = memoryStore(t);
+  const exp = store.createExperiment({
+    projectRoot: '/repo',
+    title: 'Busy reset',
+    runCommand: 'python train.py',
+  });
+  const run = store.createRun({
+    experimentId: exp.id,
+    projectRoot: '/repo',
+    launchedByAgentId: 'agent_stale',
+    command: 'python train.py',
+    phase: 'done',
+  });
+  store.enqueueNotice({
+    runId: run.id,
+    agentId: 'agent_stale',
+    dedupeKey: 'terminal:done',
+    kind: 'terminal',
+    payload: { phase: 'done' },
+  });
+  assert.deepEqual(store.listRunIdsWithPendingOutbox(), [run.id]);
+
+  store.setAgentBusy('agent_stale', true, 'ws_1');
+  store.setAgentBusy('agent_live', true, 'ws_1');
+  store.resetAgentBusyExcept(['agent_live']);
+
+  assert.equal(store.getAgentState('agent_stale')?.busy, false);
+  assert.equal(store.getAgentState('agent_live')?.busy, true);
+});

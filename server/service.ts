@@ -216,6 +216,30 @@ function preserveLocalCommitSha(
   return snapshot;
 }
 
+function hasRunMaterialChange(previous: RunRecord, next: RunRecord): boolean {
+  return (
+    previous.phase !== next.phase ||
+    previous.exitCode !== next.exitCode ||
+    previous.cancelling !== next.cancelling ||
+    previous.cancelReason !== next.cancelReason ||
+    previous.waitingReason !== next.waitingReason ||
+    previous.cancelError !== next.cancelError ||
+    previous.lostReason !== next.lostReason ||
+    previous.resultMarkdown !== next.resultMarkdown ||
+    previous.startedAt !== next.startedAt ||
+    previous.endedAt !== next.endedAt ||
+    previous.updatedAt !== next.updatedAt ||
+    previous.host !== next.host ||
+    previous.command !== next.command ||
+    previous.commitSha !== next.commitSha ||
+    previous.backendKind !== next.backendKind ||
+    previous.backendLabel !== next.backendLabel ||
+    JSON.stringify(previous.contact) !== JSON.stringify(next.contact) ||
+    JSON.stringify(previous.metrics) !== JSON.stringify(next.metrics) ||
+    JSON.stringify(previous.flags) !== JSON.stringify(next.flags)
+  );
+}
+
 /**
  * Order remote OpenResearch experiments so parents are upserted before children,
  * breaking cycles or missing parents deterministically by creation timestamp.
@@ -285,6 +309,8 @@ export class ExperimentsService {
   private eventLoopStarted = false;
   private eventAbort: AbortController | null = null;
   private eventQueue: Promise<void> = Promise.resolve();
+  private reconcileInFlight: Promise<void> | null = null;
+  private reconcileQueued = false;
   private readonly projectSyncInFlight = new Map<string, Promise<void>>();
 
   constructor(options: ExperimentsServiceOptions) {
@@ -301,6 +327,10 @@ export class ExperimentsService {
   // Lifecycle & event fan-out
   // -------------------------------------------------------------------------
 
+  attachPaseo(paseo: PaseoApi): void {
+    this.outbox.attachPaseo(paseo);
+  }
+
   bootstrap(paseo?: PaseoApi): Promise<BootstrapResult> {
     if (paseo) this.outbox.attachPaseo(paseo);
     return (async () => {
@@ -311,6 +341,16 @@ export class ExperimentsService {
         this.logger?.warn?.("paseo-experiments: engine bootstrap failed", error);
         health = await this.backend.getHealth().catch(() => emptyHealth());
       }
+      await this.outbox.recoverMissedTerminalNotices();
+      const hasActiveRuns = this.store.listActiveRuns().length > 0;
+      if (health.serverRunning || hasActiveRuns) {
+        this.startEventLoop();
+      }
+      if (health.serverRunning && hasActiveRuns) {
+        void this.reconcileActiveRuns().catch((error) => {
+          this.logger?.warn?.("paseo-experiments: active run reconciliation failed", error);
+        });
+      }
       const result: BootstrapResult = {
         ...health,
         ok: health.orxAvailable && health.serverRunning,
@@ -318,6 +358,75 @@ export class ExperimentsService {
       };
       return result;
     })();
+  }
+
+  /**
+   * Resume tracking after plugin startup or hot-reload: clear stale busy flags
+   * from a prior process, recover any terminal notices missed while down, and
+   * restart the SSE loop + active-run check whenever non-terminal runs exist.
+   */
+  resumeBackgroundTracking(): void {
+    if (this.disposed) return;
+    this.outbox.clearStaleBusyAgents();
+    void this.outbox.recoverMissedTerminalNotices().catch((error) => {
+      this.logger?.warn?.("paseo-experiments: missed terminal recovery failed", error);
+    });
+    if (this.store.listActiveRuns().length > 0) {
+      this.startEventLoop();
+      void this.reconcileActiveRuns().catch((error) => {
+        this.logger?.warn?.("paseo-experiments: active run reconciliation failed", error);
+      });
+    }
+  }
+
+  /**
+   * Poll OpenResearch directly for every run still marked non-terminal locally
+   * so completions or flags occurring during a plugin reload or SSE drop are
+   * never missed.
+   */
+  async reconcileActiveRuns(): Promise<void> {
+    if (this.disposed) return;
+    if (this.reconcileInFlight) {
+      this.reconcileQueued = true;
+      await this.reconcileInFlight;
+      return;
+    }
+
+    let finished = false;
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        do {
+          this.reconcileQueued = false;
+          if (this.disposed) return;
+          const activeRuns = this.store.listActiveRuns().filter((run) => Boolean(run.orxRunId));
+          for (const active of activeRuns) {
+            if (this.disposed) return;
+            try {
+              const snapshot = await this.backend.getRun(active.orxRunId!);
+              if (!snapshot) continue;
+              await this.applyRunSnapshot(snapshot, { skipUnchanged: true });
+            } catch (error) {
+              this.logger?.warn?.(
+                "paseo-experiments: active run reconciliation failed",
+                { runId: active.id, orxRunId: active.orxRunId },
+                error,
+              );
+            }
+          }
+        } while (this.reconcileQueued && !this.disposed);
+      } finally {
+        finished = true;
+        if (this.reconcileInFlight === task) {
+          this.reconcileInFlight = null;
+        }
+      }
+    })();
+
+    if (!finished) {
+      this.reconcileInFlight = task;
+    }
+    await task;
   }
 
   addRunsListener(filter: RunsEventsFilter, listener: RunsEventListener): () => void {
@@ -347,7 +456,11 @@ export class ExperimentsService {
       try {
         await this.backend.subscribeEvents(
           (event) => {
-            void this.handleBackendEvent(event);
+            void this.handleBackendEvent(event).catch((error) => {
+              if (!this.disposed) {
+                this.logger?.warn?.("paseo-experiments: backend event handling failed", error);
+              }
+            });
           },
           controller.signal,
         );
@@ -366,7 +479,9 @@ export class ExperimentsService {
     this.eventAbort = null;
     this.eventLoopStarted = false;
     // If a request restarted us while this loop was winding down, restart explicitly.
-    if (!this.disposed && this.listeners.size > 0) this.startEventLoop();
+    if (!this.disposed && (this.listeners.size > 0 || this.store.listActiveRuns().length > 0)) {
+      this.startEventLoop();
+    }
   }
 
   /**
@@ -383,38 +498,63 @@ export class ExperimentsService {
         this.logger?.warn?.("paseo-experiments: backend disconnected", event.error);
       } else if (event.type === "reconnected") {
         this.logger?.info?.("paseo-experiments: backend reconnected");
+        void this.reconcileActiveRuns().catch((error) => {
+          this.logger?.warn?.("paseo-experiments: active run reconciliation failed", error);
+        });
       }
       return;
     }
 
     if (!event.snapshot) return;
-    const task = this.eventQueue.then(() => this.processRunSnapshot(event.snapshot!));
-    this.eventQueue = task.catch(() => undefined);
-    await task;
+    await this.applyRunSnapshot(event.snapshot, {
+      ensureExperiment: true,
+      skipUnchanged: true,
+    });
   }
 
-  private async processRunSnapshot(snapshot: BackendRunSnapshot): Promise<void> {
-    if (this.disposed) return;
-    if (!this.store.getExperimentByOrxId(snapshot.orxExperimentId)) {
-      await this.syncExperimentForSnapshot(snapshot);
-    }
-    const previous = this.store.getRunByOrxId(snapshot.orxRunId) ?? null;
-    let next: RunRecord;
-    try {
-      next = this.store.upsertRunFromBackend(
-        preserveLocalCommitSha(snapshot, previous),
-      );
-    } catch (error) {
-      this.logger?.warn?.(
-        "paseo-experiments: ignoring run update for an unknown experiment",
-        { orxRunId: snapshot.orxRunId },
-        error,
-      );
-      return;
-    }
-    const experiment = this.store.getExperiment(next.experimentId);
-    await this.outbox.handleRunUpdate(previous, next, experiment);
-    this.broadcast({ kind: "run_updated", run: next });
+  private enqueueSnapshotTask<T>(work: () => Promise<T>): Promise<T> {
+    const task = this.eventQueue.then(work);
+    this.eventQueue = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+
+  private async applyRunSnapshot(
+    snapshot: BackendRunSnapshot,
+    options: { ensureExperiment?: boolean; skipUnchanged?: boolean; readerAgentId?: string } = {},
+  ): Promise<RunRecord | null> {
+    return this.enqueueSnapshotTask(async () => {
+      if (this.disposed) return null;
+      if (options.ensureExperiment && !this.store.getExperimentByOrxId(snapshot.orxExperimentId)) {
+        await this.syncExperimentForSnapshot(snapshot);
+      }
+      const previous = this.store.getRunByOrxId(snapshot.orxRunId) ?? null;
+      let next: RunRecord;
+      try {
+        next = this.store.upsertRunFromBackend(
+          preserveLocalCommitSha(snapshot, previous),
+        );
+      } catch (error) {
+        this.logger?.warn?.(
+          "paseo-experiments: ignoring run update for an unknown experiment",
+          { orxRunId: snapshot.orxRunId },
+          error,
+        );
+        return null;
+      }
+      if (options.readerAgentId && isTerminalPhase(next.phase)) {
+        this.store.markRunReadByAgent(next.id, options.readerAgentId);
+      }
+      if (options.skipUnchanged && previous !== null && !hasRunMaterialChange(previous, next)) {
+        return next;
+      }
+      const experiment = this.store.getExperiment(next.experimentId);
+      await this.outbox.handleRunUpdate(previous, next, experiment);
+      this.broadcast({ kind: "run_updated", run: next });
+      return next;
+    });
   }
 
   private async syncExperimentForSnapshot(snapshot: BackendRunSnapshot): Promise<void> {
@@ -489,13 +629,15 @@ export class ExperimentsService {
     projectRoot: string,
     includeRuns: boolean,
   ): Promise<void> {
-    if (!this.backend.listExperiments) return;
+    if (this.disposed || !this.backend.listExperiments) return;
     this.store.upsertProject(projectRoot, orxProjectId);
     const remoteExperiments = await this.backend.listExperiments(orxProjectId);
+    if (this.disposed) return;
     const ordered = sortExperimentsParentsFirst(remoteExperiments);
     const localIdByOrxId = new Map<string, string>();
 
     for (const remote of ordered) {
+      if (this.disposed) return;
       const parentLocalId = remote.parentOrxExperimentId
         ? localIdByOrxId.get(remote.parentOrxExperimentId) ??
           this.store.getExperimentByOrxId(remote.parentOrxExperimentId)?.id ??
@@ -518,16 +660,12 @@ export class ExperimentsService {
       localIdByOrxId.set(remote.orxExperimentId, saved.id);
     }
 
-    if (!includeRuns) return;
+    if (!includeRuns || this.disposed) return;
     const remoteRuns = await this.backend.listRuns({ orxProjectId });
     for (const remoteRun of remoteRuns) {
+      if (this.disposed) return;
       if (!this.store.getExperimentByOrxId(remoteRun.orxExperimentId)) continue;
-      const previous = this.store.getRunByOrxId(remoteRun.orxRunId) ?? null;
-      try {
-        this.store.upsertRunFromBackend(preserveLocalCommitSha(remoteRun, previous));
-      } catch {
-        // Ignore runs whose experiment was concurrently deleted or unavailable.
-      }
+      await this.applyRunSnapshot(remoteRun, { skipUnchanged: true });
     }
   }
 
@@ -754,49 +892,53 @@ export class ExperimentsService {
       force: input.force,
     });
 
-    const run = this.store.createRun({
-      orxRunId: submitted.orxRunId || null,
-      experimentId: experiment.id,
-      projectRoot: experiment.projectRoot,
-      workspaceId: input.workspaceId ?? experiment.workspaceId ?? null,
-      launchedByAgentId: input.agentId ?? null,
-      phase: submitted.phase,
-      contact: submitted.contact,
-      backendKind: submitted.backendKind || backendKind || "local",
-      backendLabel: submitted.backendLabel || backendKind || "local",
-      host: submitted.host ?? host ?? null,
-      command: submitted.command || command,
-      commitSha: snapshot.commitSha ?? submitted.commitSha,
-      snapshotPath: snapshot.snapshotPath,
-      snapshotSha256: snapshot.snapshotSha256,
-      exitCode: submitted.exitCode,
-      cancelling: submitted.cancelling,
-      cancelReason: submitted.cancelReason,
-      waitingReason: submitted.waitingReason,
-      cancelError: submitted.cancelError,
-      lostReason: submitted.lostReason,
-      resultMarkdown: submitted.resultMarkdown,
-      metrics: submitted.metrics,
-      flags: submitted.flags,
-      createdAt: submitted.createdAt,
-      startedAt: submitted.startedAt,
-      updatedAt: submitted.updatedAt,
-      endedAt: submitted.endedAt,
+    const run = await this.enqueueSnapshotTask(async () => {
+      if (input.agentId) {
+        this.store.markAgentActive(
+          input.agentId,
+          input.workspaceId ?? experiment.workspaceId ?? undefined,
+        );
+      }
+
+      const created = this.store.createRun({
+        orxRunId: submitted.orxRunId || null,
+        experimentId: experiment.id,
+        projectRoot: experiment.projectRoot,
+        workspaceId: input.workspaceId ?? experiment.workspaceId ?? null,
+        launchedByAgentId: input.agentId ?? null,
+        phase: submitted.phase,
+        contact: submitted.contact,
+        backendKind: submitted.backendKind || backendKind || "local",
+        backendLabel: submitted.backendLabel || backendKind || "local",
+        host: submitted.host ?? host ?? null,
+        command: submitted.command || command,
+        commitSha: snapshot.commitSha ?? submitted.commitSha,
+        snapshotPath: snapshot.snapshotPath,
+        snapshotSha256: snapshot.snapshotSha256,
+        exitCode: submitted.exitCode,
+        cancelling: submitted.cancelling,
+        cancelReason: submitted.cancelReason,
+        waitingReason: submitted.waitingReason,
+        cancelError: submitted.cancelError,
+        lostReason: submitted.lostReason,
+        resultMarkdown: submitted.resultMarkdown,
+        metrics: submitted.metrics,
+        flags: submitted.flags,
+        createdAt: submitted.createdAt,
+        startedAt: submitted.startedAt,
+        updatedAt: submitted.updatedAt,
+        endedAt: submitted.endedAt,
+      });
+
+      if (isTerminalPhase(created.phase) || created.flags.some((flag) => !flag.settled)) {
+        await this.outbox.handleRunUpdate(null, created, experiment);
+      } else {
+        await this.outbox.projectRunToTimelines(created, experiment);
+      }
+      this.startEventLoop();
+      this.broadcast({ kind: "run_updated", run: created });
+      return created;
     });
-
-    if (input.agentId) {
-      this.store.markAgentActive(input.agentId, input.workspaceId ?? experiment.workspaceId ?? undefined);
-    }
-
-    await this.outbox.projectRunToTimelines(run, experiment);
-    if (
-      isTerminalPhase(run.phase) ||
-      run.flags.some((flag) => !flag.settled)
-    ) {
-      await this.outbox.handleRunUpdate(null, run, experiment);
-    }
-    this.startEventLoop();
-    this.broadcast({ kind: "run_updated", run });
     return run;
   }
 
@@ -806,13 +948,8 @@ export class ExperimentsService {
     if (!current.orxRunId) throw new Error(`Run ${input.runId} has no OpenResearch run ID.`);
 
     const submitted = await this.backend.cancelRun(current.orxRunId, input.reason);
-    const next = this.store.upsertRunFromBackend(
-      preserveLocalCommitSha(submitted, current),
-    );
-    const experiment = this.store.getExperiment(next.experimentId);
-    await this.outbox.handleRunUpdate(current, next, experiment);
-    this.broadcast({ kind: "run_updated", run: next });
-    return next;
+    const next = await this.applyRunSnapshot(submitted, { skipUnchanged: false });
+    return next ?? this.store.getRun(input.runId) ?? current;
   }
 
   async getRun(runId: string, readerAgentId?: string): Promise<GetRunResult> {
@@ -823,13 +960,11 @@ export class ExperimentsService {
       try {
         const snapshot = await this.backend.getRun(run.orxRunId);
         if (snapshot) {
-          const previous = run;
-          run = this.store.upsertRunFromBackend(
-            preserveLocalCommitSha(snapshot, previous),
-          );
-          const experiment = this.store.getExperiment(run.experimentId);
-          await this.outbox.handleRunUpdate(previous, run, experiment);
-          this.broadcast({ kind: "run_updated", run });
+          const updated = await this.applyRunSnapshot(snapshot, {
+            skipUnchanged: true,
+            readerAgentId,
+          });
+          if (updated) run = updated;
         }
       } catch (error) {
         this.logger?.warn?.(
@@ -865,8 +1000,9 @@ export class ExperimentsService {
       tailBytes: input.tailBytes,
     });
 
-    if (readerAgentId && isTerminalPhase(run.phase)) {
-      this.store.markRunReadByAgent(run.id, readerAgentId);
+    const latest = this.store.getRun(run.id) ?? run;
+    if (readerAgentId && isTerminalPhase(latest.phase)) {
+      this.store.markRunReadByAgent(latest.id, readerAgentId);
     }
     return result;
   }
@@ -882,23 +1018,23 @@ export class ExperimentsService {
       input.choice,
       input.reason,
     );
-    const next = this.store.upsertRunFromBackend(
-      preserveLocalCommitSha(submitted, current),
-    );
-    const experiment = this.store.getExperiment(next.experimentId);
-    await this.outbox.handleRunUpdate(current, next, experiment);
-    this.broadcast({ kind: "run_updated", run: next });
-    return next;
+    const next = await this.applyRunSnapshot(submitted, { skipUnchanged: false });
+    return next ?? this.store.getRun(input.runId) ?? current;
   }
 
   async subscribeRunToAgent(runId: string, agentId: string): Promise<RunRecord> {
-    const run = this.store.getRun(runId);
-    if (!run) throw new Error(`Run ${runId} was not found.`);
-    this.store.markAgentActive(agentId, run.workspaceId ?? undefined);
-    this.store.subscribeAgentToRun(runId, agentId);
-    await this.outbox.projectRunToTimelines(run, this.store.getExperiment(run.experimentId));
-    this.startEventLoop();
-    return run;
+    return this.enqueueSnapshotTask(async () => {
+      const run = this.store.getRun(runId);
+      if (!run) throw new Error(`Run ${runId} was not found.`);
+      this.store.markAgentActive(agentId, run.workspaceId ?? undefined);
+      this.store.subscribeAgentToRun(runId, agentId);
+      if (isTerminalPhase(run.phase)) {
+        this.store.markRunReadByAgent(runId, agentId);
+      }
+      await this.outbox.projectRunToTimelines(run, this.store.getExperiment(run.experimentId));
+      this.startEventLoop();
+      return run;
+    });
   }
 
   // -------------------------------------------------------------------------

@@ -984,3 +984,371 @@ test("SSE run_changed for an unknown orx experiment imports it and broadcasts to
   assert.ok(importedRun);
   assert.equal(importedRun.phase, "running");
 });
+
+test("syncProjectByOrxId delivers terminal card, wakeup, and broadcast without spamming unchanged runs", async (t) => {
+  const harness = createHarness(t);
+  const { experimentId, runId, orxRunId } = await createAndLaunch(
+    harness,
+    "agent_a",
+    "SuperMimic H100",
+  );
+  const exp = harness.store.getExperiment(experimentId)!;
+
+  // Simulate SSE missing the completion (e.g. plugin reloaded before finish):
+  // mutate backend snapshot directly without emitting an SSE event.
+  const finished = snapshot({
+    ...harness.backend.snapshots.get(orxRunId)!,
+    phase: "done",
+    exitCode: 0,
+    metrics: [{ key: "wm_loss", value: 0.0275, step: 600, unit: null }],
+    flags: [
+      {
+        id: "f_stall",
+        severity: "info",
+        title: "No progress for 1m",
+        summary: "No progress for 1m since step 550",
+        settled: false,
+      },
+    ],
+    endedAt: 5_000,
+    updatedAt: 5_000,
+  });
+  harness.backend.snapshots.set(orxRunId, finished);
+  harness.backend.listExperiments = async () => [
+    {
+      orxExperimentId: exp.orxExperimentId!,
+      orxProjectId: exp.orxProjectId!,
+      parentOrxExperimentId: null,
+      slug: exp.slug,
+      title: exp.title,
+      description: exp.description ?? null,
+      runCommand: exp.runCommand,
+      branchName: exp.branchName ?? null,
+      archived: false,
+      createdAt: exp.createdAt,
+      updatedAt: exp.updatedAt,
+    },
+  ];
+
+  const broadcasts: string[] = [];
+  const off = harness.service.addRunsListener({ agentId: "agent_a" }, (event) => {
+    if (event.kind === "run_updated" && event.run) {
+      broadcasts.push(`${event.run.id}:${event.run.phase}`);
+    }
+  });
+  t.after(off);
+
+  // Opening the panel / overview calls listExperiments -> syncProjectByOrxId.
+  await harness.service.listExperiments({
+    scope: "workspace",
+    workspaceId: "ws_1",
+    projectRoot: harness.repo,
+  });
+
+  await waitFor(
+    () =>
+      harness.paseo.sends("agent_a").length === 1 &&
+      harness.paseo.appends("agent_a").at(-1)?.data.phase === "done",
+    "syncProjectByOrxId wakes agent and updates card",
+  );
+  assert.deepEqual(broadcasts, [`${runId}:done`]);
+  assert.match(harness.paseo.sends("agent_a")[0]?.text ?? "", new RegExp(runId));
+  assert.match(harness.paseo.sends("agent_a")[0]?.text ?? "", /wm_loss=0\.0275/);
+
+  // A second listExperiments sync with unchanged state must not spam cards or broadcasts.
+  const appendsBefore = harness.paseo.appends("agent_a").length;
+  await harness.service.listExperiments({
+    scope: "workspace",
+    workspaceId: "ws_1",
+    projectRoot: harness.repo,
+  });
+  await settle();
+  assert.equal(harness.paseo.appends("agent_a").length, appendsBefore);
+  assert.equal(harness.paseo.sends("agent_a").length, 1);
+  assert.equal(broadcasts.length, 1);
+});
+
+test("resumeBackgroundTracking and SSE reconnect reconcile active runs that finished while disconnected", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Reload survival");
+
+  // Simulate a plugin hot-reload: dispose the old service while keeping the same SQLite DB & backend state.
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-exp-reload-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const dbPath = path.join(tmpDir, "state.db");
+
+  const firstStore = new ExperimentStore(dbPath);
+  const firstOutbox = new OutboxDispatcher({
+    store: firstStore,
+    getSettings: () => settings(),
+    retryIntervalMs: 0,
+  });
+  firstOutbox.attachPaseo(harness.paseo.asApi());
+  const firstService = new ExperimentsService({
+    store: firstStore,
+    backend: harness.backend,
+    outbox: firstOutbox,
+    getSettings: () => settings(),
+    snapshotDir: path.join(tmpDir, "snapshots"),
+  });
+  const exp = await firstService.createExperiment({
+    projectRoot: harness.repo,
+    workspaceId: "ws_1",
+    agentId: "agent_reload",
+    title: "Overnight run",
+    runCommand: "python train.py",
+  });
+  const launched = await firstService.launchRun({
+    experimentId: exp.id,
+    workspaceId: "ws_1",
+    agentId: "agent_reload",
+    cwd: harness.repo,
+  });
+  firstStore.close();
+
+  // While the plugin is down, the run completes in OpenResearch.
+  harness.backend.snapshots.set(
+    launched.orxRunId!,
+    snapshot({
+      ...harness.backend.snapshots.get(launched.orxRunId!)!,
+      phase: "done",
+      exitCode: 0,
+      endedAt: 8_000,
+      updatedAt: 8_000,
+    }),
+  );
+
+  // Fresh plugin instance starts up without any UI panel open yet (`paseo` not attached yet).
+  const reloadedStore = new ExperimentStore(dbPath);
+  const reloadedOutbox = new OutboxDispatcher({
+    store: reloadedStore,
+    getSettings: () => settings(),
+    retryIntervalMs: 0,
+  });
+  const reloadedService = new ExperimentsService({
+    store: reloadedStore,
+    backend: harness.backend,
+    outbox: reloadedOutbox,
+    getSettings: () => settings(),
+    snapshotDir: path.join(tmpDir, "snapshots"),
+  });
+  t.after(async () => {
+    await reloadedService.dispose();
+  });
+
+  reloadedService.resumeBackgroundTracking();
+  await waitFor(
+    () =>
+      reloadedStore.getRun(launched.id)?.phase === "done" &&
+      reloadedStore.listPendingOutboxForAgent("agent_reload").length === 1,
+    "reloaded service reconciles active run into pending outbox",
+  );
+
+  // When a client connects or bootstrap attaches paseo, the card and wakeup both deliver.
+  await reloadedService.bootstrap(harness.paseo.asApi());
+  await waitFor(
+    () =>
+      harness.paseo.sends("agent_reload").length === 1 &&
+      harness.paseo.appends("agent_reload").at(-1)?.data.phase === "done",
+    "bootstrap flushes recovered wakeup and deferred timeline card",
+  );
+
+  // Also verify SSE reconnected reconciles the first harness's active run.
+  harness.backend.snapshots.set(
+    orxRunId,
+    snapshot({
+      ...harness.backend.snapshots.get(orxRunId)!,
+      phase: "failed",
+      exitCode: 1,
+      endedAt: 9_000,
+      updatedAt: 9_000,
+    }),
+  );
+  await harness.service.handleBackendEvent({ type: "reconnected" });
+  await waitFor(
+    () =>
+      harness.store.getRun(runId)?.phase === "failed" &&
+      harness.paseo.sends("agent_a").length === 1,
+    "SSE reconnected reconciles active run",
+  );
+});
+
+test("exp_wake on an already-terminal run projects the card without triggering a spurious recovery wakeup", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Already finished");
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    endedAt: 4_000,
+    updatedAt: 4_000,
+  });
+  await waitFor(() => harness.paseo.sends("agent_a").length === 1, "agent_a wakeup");
+
+  const wake = await harness.runTool("exp_wake", { runId }, "agent_b");
+  assert.equal(wake.isError, undefined, wake.text);
+  assert.equal(harness.paseo.appends("agent_b").length, 1);
+
+  const recovered = await harness.outbox.recoverMissedTerminalNotices();
+  assert.equal(recovered, 0);
+  await settle();
+  assert.equal(harness.paseo.sends("agent_b").length, 0);
+});
+
+test("resumeBackgroundTracking clears stale busy flags from before reload without interrupting active turns", async (t) => {
+  const harness = createHarness(t);
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-exp-busy-reload-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const dbPath = path.join(tmpDir, "state.db");
+
+  const firstStore = new ExperimentStore(dbPath);
+  const exp = firstStore.createExperiment({
+    orxExperimentId: "orx_exp_busy",
+    orxProjectId: "orx_proj_busy",
+    projectRoot: harness.repo,
+    workspaceId: "ws_1",
+    title: "Stale busy recovery",
+    runCommand: "python train.py",
+  });
+  // Agent whose turn finished while plugin was down (busy=1 stuck in SQLite, idle in Paseo).
+  firstStore.createRun({
+    orxRunId: "orx_run_idle_agent",
+    experimentId: exp.id,
+    projectRoot: harness.repo,
+    workspaceId: "ws_1",
+    launchedByAgentId: "agent_idle_after_reload",
+    command: "python train.py",
+    phase: "done",
+    exitCode: 0,
+    endedAt: 5_000,
+    updatedAt: 5_000,
+  });
+  firstStore.setAgentBusy("agent_idle_after_reload", true, "ws_1");
+
+  // Agent still running its turn in Paseo across the reload.
+  firstStore.createRun({
+    orxRunId: "orx_run_running_agent",
+    experimentId: exp.id,
+    projectRoot: harness.repo,
+    workspaceId: "ws_1",
+    launchedByAgentId: "agent_still_running",
+    command: "python train.py",
+    phase: "done",
+    exitCode: 0,
+    endedAt: 5_100,
+    updatedAt: 5_100,
+  });
+  firstStore.setAgentBusy("agent_still_running", true, "ws_1");
+  firstStore.close();
+
+  harness.paseo.state("agent_idle_after_reload").status = "idle";
+  harness.paseo.state("agent_still_running").status = "running";
+
+  const reloadedStore = new ExperimentStore(dbPath);
+  const reloadedOutbox = new OutboxDispatcher({
+    store: reloadedStore,
+    getSettings: () => settings(),
+    retryIntervalMs: 0,
+  });
+  const reloadedService = new ExperimentsService({
+    store: reloadedStore,
+    backend: harness.backend,
+    outbox: reloadedOutbox,
+    getSettings: () => settings(),
+    snapshotDir: path.join(tmpDir, "snapshots"),
+  });
+  t.after(async () => {
+    await reloadedService.dispose();
+  });
+
+  reloadedService.resumeBackgroundTracking();
+  await reloadedService.bootstrap(harness.paseo.asApi());
+
+  await waitFor(
+    () => harness.paseo.sends("agent_idle_after_reload").length === 1,
+    "stale-busy idle agent wakes after reload",
+  );
+  await settle();
+  assert.equal(harness.paseo.sends("agent_still_running").length, 0);
+  assert.equal(reloadedStore.getAgentState("agent_still_running")?.busy, true);
+});
+
+test("post-terminal metrics refresh timeline cards without duplicate wakeups and unchanged SSE replays are ignored", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Post-terminal metrics");
+
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    metrics: [],
+    endedAt: 4_000,
+    updatedAt: 4_000,
+  });
+  await waitFor(
+    () =>
+      harness.paseo.sends("agent_a").length === 1 &&
+      harness.paseo.appends("agent_a").at(-1)?.data.phase === "done",
+    "initial terminal wakeup",
+  );
+
+  // Unchanged SSE replay (e.g. `event: snapshot` on reconnect) must not spam timeline or broadcasts.
+  const appendsBeforeReplay = harness.paseo.appends("agent_a").length;
+  const broadcasts: string[] = [];
+  const off = harness.service.addRunsListener({ agentId: "agent_a" }, (event) => {
+    if (event.kind === "run_updated" && event.run) broadcasts.push(event.run.id);
+  });
+  t.after(off);
+
+  await harness.service.handleBackendEvent({
+    type: "run_changed",
+    orxRunId,
+    snapshot: harness.backend.snapshots.get(orxRunId)!,
+  });
+  await settle();
+  assert.equal(harness.paseo.appends("agent_a").length, appendsBeforeReplay);
+  assert.equal(broadcasts.length, 0);
+  assert.equal(harness.paseo.sends("agent_a").length, 1);
+
+  // Metrics arriving after terminal phase refresh the card without sending a second wakeup.
+  harness.backend.updateRun(orxRunId, {
+    phase: "done",
+    exitCode: 0,
+    metrics: [{ key: "wm_loss", value: 0.021, step: 800, unit: null }],
+    endedAt: 4_000,
+    updatedAt: 4_500,
+  });
+  await waitFor(
+    () => harness.paseo.appends("agent_a").length === appendsBeforeReplay + 1,
+    "post-terminal metrics card refresh",
+  );
+  await settle();
+  assert.equal(harness.paseo.sends("agent_a").length, 1);
+  assert.deepEqual(broadcasts, [runId]);
+});
+
+test("getRun with readerAgentId suppresses duplicate wakeup for the reader while waking other subscribers", async (t) => {
+  const harness = createHarness(t);
+  const { runId, orxRunId } = await createAndLaunch(harness, "agent_a", "Reader dedupe");
+  await harness.service.subscribeRunToAgent(runId, "agent_b");
+
+  // Mutate backend snapshot directly to done without SSE delivery.
+  harness.backend.snapshots.set(
+    orxRunId,
+    snapshot({
+      ...harness.backend.snapshots.get(orxRunId)!,
+      phase: "done",
+      exitCode: 0,
+      endedAt: 6_000,
+      updatedAt: 6_000,
+    }),
+  );
+
+  // agent_a reads status directly (even without busy=true): must NOT wake agent_a, MUST wake agent_b.
+  const res = await harness.service.getRun(runId, "agent_a");
+  assert.equal(res.run.phase, "done");
+  await waitFor(() => harness.paseo.sends("agent_b").length === 1, "other subscriber wakes");
+  await settle();
+  assert.equal(harness.paseo.sends("agent_a").length, 0);
+  assert.equal(harness.paseo.appends("agent_a").at(-1)?.data.phase, "done");
+  assert.equal(harness.paseo.appends("agent_b").at(-1)?.data.phase, "done");
+});
