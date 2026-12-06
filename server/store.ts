@@ -8,11 +8,14 @@ import type {
   ActiveCounts,
   ExperimentRecord,
   ExperimentScope,
+  ExperimentsOverview,
   FlagSummary,
   MetricPoint,
   OutboxNoticeKind,
   OutboxStatus,
+  OverviewActiveRun,
   ProjectExperimentMode,
+  ProjectOverviewSummary,
   RunContact,
   RunPhase,
   RunRecord,
@@ -1233,6 +1236,131 @@ export class ExperimentStore {
         }
       : result.activeCounts;
     return { counts };
+  }
+
+  getExperimentsOverview(): ExperimentsOverview {
+    const projectRows = this.db
+      .prepare('SELECT * FROM projects')
+      .all() as unknown as ProjectRow[];
+    const experimentRows = this.db
+      .prepare('SELECT * FROM experiments WHERE archived = 0 ORDER BY updated_at DESC')
+      .all() as unknown as ExperimentRow[];
+    const runRows = this.db
+      .prepare('SELECT * FROM runs ORDER BY updated_at DESC')
+      .all() as unknown as RunRow[];
+
+    const projectsByRoot = new Map<string, ProjectRecord>();
+    for (const row of projectRows) {
+      const record = mapProject(row);
+      projectsByRoot.set(record.projectRoot, record);
+    }
+
+    const experiments = experimentRows.map(mapExperiment);
+    const experimentById = new Map<string, ExperimentRecord>();
+    const experimentsByRoot = new Map<string, ExperimentRecord[]>();
+    for (const experiment of experiments) {
+      experimentById.set(experiment.id, experiment);
+      const bucket = experimentsByRoot.get(experiment.projectRoot);
+      if (bucket) bucket.push(experiment);
+      else experimentsByRoot.set(experiment.projectRoot, [experiment]);
+    }
+
+    const runs = runRows.map(mapRun);
+    const runsByRoot = new Map<string, RunRecord[]>();
+    const activeRuns: OverviewActiveRun[] = [];
+    for (const run of runs) {
+      const exp = experimentById.get(run.experimentId);
+      const root = exp?.projectRoot ?? run.projectRoot;
+      const bucket = runsByRoot.get(root);
+      if (bucket) bucket.push(run);
+      else runsByRoot.set(root, [run]);
+
+      const isActive = !isTerminalPhase(run.phase);
+      const hasOpenFlag = run.flags.some((flag) => !flag.settled);
+      if (isActive || hasOpenFlag) {
+        activeRuns.push({
+          run,
+          experimentTitle: exp?.title ?? run.experimentId,
+          projectName: path.basename(root) || root,
+        });
+      }
+    }
+
+    activeRuns.sort((left, right) => {
+      const leftRunning = isTerminalPhase(left.run.phase) ? 0 : 1;
+      const rightRunning = isTerminalPhase(right.run.phase) ? 0 : 1;
+      if (leftRunning !== rightRunning) return rightRunning - leftRunning;
+      return right.run.updatedAt - left.run.updatedAt;
+    });
+
+    const roots = new Set<string>([
+      ...projectsByRoot.keys(),
+      ...experimentsByRoot.keys(),
+      ...runsByRoot.keys(),
+    ]);
+
+    const projects: ProjectOverviewSummary[] = [];
+    for (const projectRoot of roots) {
+      const meta = projectsByRoot.get(projectRoot);
+      const mode: ProjectExperimentMode = meta?.experimentMode ?? 'auto';
+      const projectExps = experimentsByRoot.get(projectRoot) ?? [];
+      const projectRuns = runsByRoot.get(projectRoot) ?? [];
+      const orxProjectId = meta?.orxProjectId ?? null;
+
+      // Skip quiet everyday repositories that have no experiment signals.
+      if (projectExps.length === 0 && projectRuns.length === 0 && mode !== 'on' && !orxProjectId) {
+        continue;
+      }
+
+      const workspaceIdSet = new Set<string>();
+      for (const exp of projectExps) {
+        if (exp.workspaceId) workspaceIdSet.add(exp.workspaceId);
+      }
+      for (const run of projectRuns) {
+        if (run.workspaceId) workspaceIdSet.add(run.workspaceId);
+      }
+
+      const runningCount = projectRuns.filter((run) => !isTerminalPhase(run.phase)).length;
+      const flaggedCount = projectRuns.filter((run) =>
+        run.flags.some((flag) => !flag.settled),
+      ).length;
+      const latestRun = projectRuns[0] ?? null;
+      const latestExperiment =
+        (latestRun ? experimentById.get(latestRun.experimentId) : null) ?? projectExps[0] ?? null;
+      const lastActivityAt = Math.max(
+        latestRun?.updatedAt ?? 0,
+        projectExps[0]?.updatedAt ?? 0,
+        meta?.updatedAt ?? 0,
+      );
+
+      projects.push({
+        projectRoot,
+        name: path.basename(projectRoot) || projectRoot,
+        mode,
+        orxProjectId,
+        experimentCount: projectExps.length,
+        runningCount,
+        flaggedCount,
+        totalRuns: projectRuns.length,
+        latestRun,
+        latestExperimentTitle: latestExperiment?.title ?? null,
+        lastActivityAt,
+        workspaceIds: [...workspaceIdSet],
+      });
+    }
+
+    projects.sort((left, right) => {
+      const leftHot = left.runningCount + left.flaggedCount > 0 ? 1 : 0;
+      const rightHot = right.runningCount + right.flaggedCount > 0 ? 1 : 0;
+      if (leftHot !== rightHot) return rightHot - leftHot;
+      if (left.runningCount !== right.runningCount) return right.runningCount - left.runningCount;
+      const leftHasWork = left.experimentCount + left.totalRuns > 0 ? 1 : 0;
+      const rightHasWork = right.experimentCount + right.totalRuns > 0 ? 1 : 0;
+      if (leftHasWork !== rightHasWork) return rightHasWork - leftHasWork;
+      return right.lastActivityAt - left.lastActivityAt;
+    });
+
+    return { activeRuns, projects };
   }
 
   searchRuns(query: string, limit = 20): RunRecord[] {

@@ -296,3 +296,32 @@ export const ActiveCountsSchema = z.object({
   total: z.number(),
 });
 export type ActiveCounts = z.infer<typeof ActiveCountsSchema>;
+
+export const OverviewActiveRunSchema = z.object({
+  run: RunRecordSchema,
+  experimentTitle: z.string(),
+  projectName: z.string(),
+});
+export type OverviewActiveRun = z.infer<typeof OverviewActiveRunSchema>;
+
+export const ProjectOverviewSummarySchema = z.object({
+  projectRoot: z.string(),
+  name: z.string(),
+  mode: ProjectExperimentModeSchema,
+  orxProjectId: z.string().nullable(),
+  experimentCount: z.number(),
+  runningCount: z.number(),
+  flaggedCount: z.number(),
+  totalRuns: z.number(),
+  latestRun: RunRecordSchema.nullable(),
+  latestExperimentTitle: z.string().nullable(),
+  lastActivityAt: z.number(),
+  workspaceIds: z.array(z.string()),
+});
+export type ProjectOverviewSummary = z.infer<typeof ProjectOverviewSummarySchema>;
+
+export const ExperimentsOverviewSchema = z.object({
+  activeRuns: z.array(OverviewActiveRunSchema),
+  projects: z.array(ProjectOverviewSummarySchema),
+});
+export type ExperimentsOverview = z.infer<typeof ExperimentsOverviewSchema>;

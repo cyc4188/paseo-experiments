@@ -14,6 +14,7 @@ import type {
   ComputeTestResult,
   ExperimentRecord,
   ExperimentScope,
+  ExperimentsOverview,
   FlagChoice,
   ProjectExperimentMode,
   ProjectModeInfo,
@@ -598,6 +599,28 @@ export class ExperimentsService {
       includeArchived: input.includeArchived ?? false,
     };
     return this.store.listByScope(query);
+  }
+
+  async getExperimentsOverview(): Promise<ExperimentsOverview> {
+    this.startEventLoop();
+    if (this.backend.listProjects && this.backend.listExperiments) {
+      try {
+        const health = await this.backend.getHealth().catch(() => emptyHealth());
+        if (health.serverRunning) {
+          const remoteProjects = await this.backend.listProjects();
+          for (const remote of remoteProjects) {
+            const root = await resolveGitProjectRoot(remote.projectRoot);
+            await this.syncProjectByOrxId(remote.orxProjectId, root, true);
+          }
+        }
+      } catch (error) {
+        this.logger?.warn?.(
+          "paseo-experiments: could not refresh projects for overview; using cached state",
+          error,
+        );
+      }
+    }
+    return this.store.getExperimentsOverview();
   }
 
   async createExperiment(input: CreateExperimentServiceInput): Promise<ExperimentRecord> {

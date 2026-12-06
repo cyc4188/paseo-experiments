@@ -14,6 +14,7 @@ import {
   computeStatusRpc,
   configureComputeBackendRpc,
   createExperimentRpc,
+  experimentsOverviewRpc,
   getComputeBackendRpc,
   getRunRpc,
   launchRunRpc,
@@ -79,6 +80,11 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(listExperimentsRpc, (input, context) => {
     outbox.attachPaseo(context.paseo);
     return service.listExperiments(input);
+  });
+
+  server.handle(experimentsOverviewRpc, (_input, context) => {
+    outbox.attachPaseo(context.paseo);
+    return service.getExperimentsOverview();
   });
 
   server.handle(createExperimentRpc, (input, context) => {

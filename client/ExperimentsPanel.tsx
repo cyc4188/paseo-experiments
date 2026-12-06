@@ -2306,9 +2306,11 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
 
   const showList = !compact || !selectedExperiment;
   const showDetail = !compact || Boolean(selectedExperiment);
+  const showPanelHeader = !compact || !selectedExperiment;
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {showPanelHeader ? (
       <View
         style={{
           paddingHorizontal: 14,
@@ -2439,6 +2441,7 @@ export function ExperimentsPanel(props: PluginWorkspacePanelProps) {
           ) : null}
         </View>
       </View>
+      ) : null}
 
       {experimentsQuery.isError ? (
         <View style={{ padding: 12 }}>

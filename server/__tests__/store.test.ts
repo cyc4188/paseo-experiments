@@ -562,3 +562,60 @@ test('project experiment_mode defaults to auto, persists updates, and migrates l
   assert.equal(savedOff.experimentMode, 'off');
   assert.equal(savedOff.orxProjectId, 'orx_proj_dev', 'setProjectMode preserves orx_project_id');
 });
+
+test('getExperimentsOverview surfaces active runs and experiment projects while hiding quiet repos', (t) => {
+  const store = memoryStore(t);
+
+  // Quiet everyday repo (auto + no experiments + no orxProjectId) must be excluded.
+  store.setProjectMode('/repo/everyday', 'auto');
+  store.setProjectMode('/repo/enabled-only', 'on');
+
+  const expDone = store.createExperiment({
+    projectRoot: '/repo/nanochat',
+    workspaceId: 'ws_nano',
+    title: 'Baseline nanochat',
+    runCommand: 'python train.py',
+    updatedAt: 2_000,
+  });
+  store.createRun({
+    experimentId: expDone.id,
+    projectRoot: '/repo/nanochat',
+    workspaceId: 'ws_nano',
+    command: 'python train.py',
+    phase: 'done',
+    metrics: [{ key: 'loss', value: 0.42, unit: null }],
+    updatedAt: 2_500,
+  });
+
+  const expRunning = store.createExperiment({
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_rlinf',
+    title: 'SuperMimic H100',
+    runCommand: 'bash train.sh',
+    updatedAt: 3_000,
+  });
+  const activeRun = store.createRun({
+    experimentId: expRunning.id,
+    projectRoot: '/repo/rlinf',
+    workspaceId: 'ws_rlinf',
+    command: 'bash train.sh',
+    phase: 'running',
+    backendKind: 'slurm',
+    backendLabel: 'Slurm (hpc3)',
+    updatedAt: 3_500,
+  });
+
+  const overview = store.getExperimentsOverview();
+  assert.equal(overview.activeRuns.length, 1);
+  assert.equal(overview.activeRuns[0]?.run.id, activeRun.id);
+  assert.equal(overview.activeRuns[0]?.experimentTitle, 'SuperMimic H100');
+  assert.equal(overview.activeRuns[0]?.projectName, 'rlinf');
+
+  // Running project first, then nanochat, then enabled-only; everyday repo hidden.
+  assert.deepEqual(
+    overview.projects.map((project) => project.projectRoot),
+    ['/repo/rlinf', '/repo/nanochat', '/repo/enabled-only'],
+  );
+  assert.equal(overview.projects[0]?.runningCount, 1);
+  assert.equal(overview.projects[1]?.latestRun?.metrics[0]?.value, 0.42);
+});

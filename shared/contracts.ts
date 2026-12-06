@@ -13,6 +13,7 @@ import {
   ComputeTestResultSchema,
   ExperimentRecordSchema,
   ExperimentScopeSchema,
+  ExperimentsOverviewSchema,
   FlagChoiceSchema,
   ProjectExperimentModeSchema,
   ProjectModeInfoSchema,
@@ -49,6 +50,12 @@ export const listExperimentsRpc = defineRpc({
     runs: z.array(RunRecordSchema),
     activeCounts: ActiveCountsSchema,
   }),
+});
+
+export const experimentsOverviewRpc = defineRpc({
+  name: "experiments.overview",
+  input: z.object({}),
+  output: ExperimentsOverviewSchema,
 });
 
 export const createExperimentRpc = defineRpc({
