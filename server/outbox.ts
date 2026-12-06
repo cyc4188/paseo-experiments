@@ -356,9 +356,13 @@ export class OutboxDispatcher {
     }
   }
 
+  onAgentOpened(agentId: string, workspaceId?: string | null): void {
+    this.store.markAgentActive(agentId, workspaceId ?? undefined);
+  }
+
   onTurnBefore(agentId: string, workspaceId?: string | null): void {
+    this.store.markAgentActive(agentId, workspaceId ?? undefined);
     this.store.setAgentBusy(agentId, true, workspaceId ?? undefined);
-    this.store.markAgentStoppedByUser(agentId, false);
   }
 
   async onTurnAfter(agentId: string, outcome: PluginTurnOutcome): Promise<void> {

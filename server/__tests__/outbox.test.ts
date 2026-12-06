@@ -601,3 +601,38 @@ test('new unsettled flags are enqueued once and deduped across updates', (t) => 
     assert.equal(fake.sends('agent_1').length, 1);
   })();
 });
+
+test('resuming a previously closed agent clears archived state so cards and wakeups deliver', (t) => {
+  const store = memoryStore(t);
+  const fake = new FakePaseo();
+  fake.seed('agent_1');
+  const dispatcher = makeDispatcher(store, fake);
+
+  const experiment = makeExperiment(store);
+  const run = makeRun(store, experiment, 'agent_1', { phase: 'running', updatedAt: 1_000 });
+
+  return (async () => {
+    // Closing an idle agent marks it archived in local state.
+    dispatcher.onAgentClosed('agent_1');
+    assert.equal(store.getAgentState('agent_1')?.archived, true);
+
+    // Resuming the persisted agent via open or a new turn must clear archived.
+    dispatcher.onAgentOpened('agent_1', 'wks_1');
+    assert.equal(store.getAgentState('agent_1')?.archived, false);
+
+    // Even if closed again, starting a new turn must also clear archived.
+    dispatcher.onAgentClosed('agent_1');
+    dispatcher.onTurnBefore('agent_1', 'wks_1');
+    assert.equal(store.getAgentState('agent_1')?.archived, false);
+    assert.equal(store.getAgentState('agent_1')?.busy, true);
+
+    const finished = withRun(run, { phase: 'done', exitCode: 0, endedAt: 2_000, updatedAt: 2_000 });
+    await dispatcher.handleRunUpdate(run, finished, experiment);
+    assert.equal(fake.appends('agent_1').length, 1, 'timeline card must be projected');
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 1, 'wakeup must be enqueued');
+
+    await dispatcher.onTurnAfter('agent_1', { kind: 'completed' });
+    assert.equal(fake.sends('agent_1').length, 1, 'wakeup must be delivered when turn finishes');
+    assert.equal(store.listPendingOutboxForAgent('agent_1').length, 0);
+  })();
+});

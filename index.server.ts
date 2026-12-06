@@ -236,6 +236,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     server.addHook("agent.open.before", async (payload, context) => {
       outbox.attachPaseo(context.paseo);
       const { request } = payload;
+      outbox.onAgentOpened(request.agentId, request.workspaceId);
       if (request.purpose !== "interactive" || !getSettings().injectAgentTools) {
         return;
       }

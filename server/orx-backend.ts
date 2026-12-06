@@ -58,6 +58,7 @@ export interface ServerEndpoint {
   instance?: string;
   port: number | null;
   version?: string;
+  pid?: number;
 }
 
 export function computeHelloProof(token: string, instance: string, nonce: string): string {
@@ -864,7 +865,23 @@ export class OrxBackend implements RunBackend {
       instance: descriptor.instance,
       port: descriptor.port,
       version: descriptor.version,
+      pid: descriptor.pid > 0 ? descriptor.pid : undefined,
     };
+  }
+
+  private isFixedEndpoint(): boolean {
+    return Boolean(this.options.baseUrl && this.options.token);
+  }
+
+  /**
+   * Drop the cached `orx up` endpoint if the detached process has exited (for
+   * example, after OpenResearch's 10-minute idle timeout).
+   */
+  private dropDeadEndpoint(): void {
+    if (this.isFixedEndpoint() || !this.endpoint) return;
+    if (this.endpoint.pid && !isProcessAlive(this.endpoint.pid)) {
+      this.endpoint = null;
+    }
   }
 
   private async startDetached(): Promise<void> {
@@ -896,6 +913,7 @@ export class OrxBackend implements RunBackend {
 
   private async requireEndpoint(): Promise<ServerEndpoint> {
     this.refreshCachedSettings();
+    this.dropDeadEndpoint();
     if (this.endpoint) return this.endpoint;
     await this.ensureReady();
     if (!this.endpoint) throw new Error("OpenResearch's local server is not available.");
@@ -907,21 +925,40 @@ export class OrxBackend implements RunBackend {
     init: RequestInit = {},
     allowNotFound = false,
   ): Promise<{ status: number; text: string }> {
-    const endpoint = await this.requireEndpoint();
-    const headers = new Headers(init.headers);
-    if (!headers.has("accept")) headers.set("accept", "application/json");
-    if (endpoint.token && !headers.has("authorization")) {
-      headers.set("authorization", `Bearer ${endpoint.token}`);
+    const attempt = async (): Promise<{ status: number; text: string }> => {
+      const endpoint = await this.requireEndpoint();
+      const headers = new Headers(init.headers);
+      if (!headers.has("accept")) headers.set("accept", "application/json");
+      if (endpoint.token && !headers.has("authorization")) {
+        headers.set("authorization", `Bearer ${endpoint.token}`);
+      }
+      const response = await this.fetchImpl(`${endpoint.baseUrl}${pathname}`, {
+        ...init,
+        headers,
+      });
+      const text = await response.text();
+      if (!response.ok && !(allowNotFound && response.status === 404)) {
+        throw new OrxHttpError(response.status, text);
+      }
+      return { status: response.status, text };
+    };
+
+    try {
+      return await attempt();
+    } catch (error) {
+      // If a managed `orx up --headless` server exited while idle, drop the stale
+      // endpoint and restart/rediscover once before surfacing a fetch failure.
+      if (
+        error instanceof OrxHttpError ||
+        this.isFixedEndpoint() ||
+        this.disposed ||
+        init.signal?.aborted
+      ) {
+        throw error;
+      }
+      this.endpoint = null;
+      return attempt();
     }
-    const response = await this.fetchImpl(`${endpoint.baseUrl}${pathname}`, {
-      ...init,
-      headers,
-    });
-    const text = await response.text();
-    if (!response.ok && !(allowNotFound && response.status === 404)) {
-      throw new OrxHttpError(response.status, text);
-    }
-    return { status: response.status, text };
   }
 
   private async requestJson<T>(
@@ -946,6 +983,7 @@ export class OrxBackend implements RunBackend {
   async getHealth(): Promise<BackendHealth> {
     const binary = await this.findOrxBinary();
     const version = binary ? await this.orxVersion(binary) : null;
+    this.dropDeadEndpoint();
     if (this.endpoint) {
       return {
         orxAvailable: binary !== null,
@@ -968,6 +1006,7 @@ export class OrxBackend implements RunBackend {
 
   async ensureReady(): Promise<BackendHealth> {
     this.refreshCachedSettings();
+    this.dropDeadEndpoint();
     if (this.endpoint) return this.getHealth();
 
     const live = await this.discoverLive();
@@ -1692,6 +1731,9 @@ export class OrxBackend implements RunBackend {
           throw new Error("OpenResearch event stream closed.");
         } catch (error) {
           if (controller.signal.aborted || signal.aborted) break;
+          if (!this.isFixedEndpoint()) {
+            this.endpoint = null;
+          }
           if (!disconnected) {
             disconnected = true;
             onEvent({

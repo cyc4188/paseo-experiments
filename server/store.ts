@@ -1379,10 +1379,30 @@ export class ExperimentStore {
          VALUES (?, ?, ?, 0, 0, ?)
          ON CONFLICT(agent_id) DO UPDATE SET
            busy = excluded.busy,
+           archived = CASE WHEN excluded.busy = 1 THEN 0 ELSE agent_state.archived END,
            workspace_id = COALESCE(excluded.workspace_id, agent_state.workspace_id),
            updated_at = excluded.updated_at`,
       )
       .run(agentId, nullable(workspaceId), busy ? 1 : 0, ts);
+  }
+
+  /**
+   * Clear any stale `archived` / `stopped_by_user` flags when a previously
+   * closed/suspended agent is resumed, opens a new session, or launches/watches a run.
+   */
+  markAgentActive(agentId: string, workspaceId?: string): void {
+    const ts = now();
+    this.db
+      .prepare(
+        `INSERT INTO agent_state (agent_id, workspace_id, busy, archived, stopped_by_user, updated_at)
+         VALUES (?, ?, 0, 0, 0, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           archived = 0,
+           stopped_by_user = 0,
+           workspace_id = COALESCE(excluded.workspace_id, agent_state.workspace_id),
+           updated_at = excluded.updated_at`,
+      )
+      .run(agentId, nullable(workspaceId), ts);
   }
 
   markAgentArchived(agentId: string): void {

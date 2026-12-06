@@ -761,6 +761,10 @@ export class ExperimentsService {
       endedAt: submitted.endedAt,
     });
 
+    if (input.agentId) {
+      this.store.markAgentActive(input.agentId, input.workspaceId ?? experiment.workspaceId ?? undefined);
+    }
+
     await this.outbox.projectRunToTimelines(run, experiment);
     if (
       isTerminalPhase(run.phase) ||
@@ -867,6 +871,7 @@ export class ExperimentsService {
   async subscribeRunToAgent(runId: string, agentId: string): Promise<RunRecord> {
     const run = this.store.getRun(runId);
     if (!run) throw new Error(`Run ${runId} was not found.`);
+    this.store.markAgentActive(agentId, run.workspaceId ?? undefined);
     this.store.subscribeAgentToRun(runId, agentId);
     await this.outbox.projectRunToTimelines(run, this.store.getExperiment(run.experimentId));
     this.startEventLoop();

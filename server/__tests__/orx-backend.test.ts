@@ -816,6 +816,73 @@ test("OrxBackend.ensureReady starts the new data dir instead of trusting a stale
   }
 });
 
+test("OrxBackend recovers automatically when a managed orx up server exits and restarts on a new port", async () => {
+  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-orx-revive-"));
+  const dataDir = path.join(temporary, "data");
+  await fs.mkdir(dataDir);
+  const descriptorPath = resolveServerDescriptorPath(dataDir);
+  await fs.mkdir(path.dirname(descriptorPath), { recursive: true });
+
+  const makeHelloAndRunServer = (instance: string, token: string) =>
+    mockServer((request, response) => {
+      if (request.url.pathname === "/api/v2/hello") {
+        const nonce = request.url.searchParams.get("nonce") ?? "";
+        return json(response, {
+          instance,
+          proto: 2,
+          version: "test",
+          proof: computeHelloProof(token, instance, nonce),
+        });
+      }
+      if (request.url.pathname === "/api/v2/runs/run-1") {
+        return json(response, sampleRun({ id: "run-1", status: "done" }));
+      }
+      json(response, { error: "not found" }, 404);
+    });
+
+  const serverA = await makeHelloAndRunServer("instance-a", "token-a");
+  let serverB: Awaited<ReturnType<typeof makeHelloAndRunServer>> | null = null;
+  const writeDescriptor = (port: number, instance: string, token: string) =>
+    fs.writeFile(
+      descriptorPath,
+      JSON.stringify({
+        instance,
+        pid: process.pid,
+        starttime: 0,
+        port,
+        version: "test",
+        proto: 2,
+        token,
+      }),
+    );
+
+  try {
+    await writeDescriptor(Number(new URL(serverA.url).port), "instance-a", "token-a");
+    const backend = new OrxBackend(
+      { orxDataDir: dataDir },
+      { discoveryTimeoutMs: 1_000, discoveryPollMs: 10 },
+    );
+
+    const first = await backend.getRun("run-1");
+    assert.equal(first?.orxRunId, "run-1");
+
+    // Simulate `orx up` exiting after idle timeout and a replacement server
+    // starting on a new port.
+    await serverA.close();
+    serverB = await makeHelloAndRunServer("instance-b", "token-b");
+    await writeDescriptor(Number(new URL(serverB.url).port), "instance-b", "token-b");
+
+    const recovered = await backend.getRun("run-1");
+    assert.equal(recovered?.orxRunId, "run-1");
+    assert.equal(recovered?.phase, "done");
+  } finally {
+    await serverA.close().catch(() => undefined);
+    await serverB?.close().catch(() => undefined);
+    await fs.rm(descriptorPath, { force: true });
+    await fs.rm(temporary, { recursive: true, force: true });
+  }
+});
+
 test("OrxBackend compute settings API manages overview, default, SSH hosts, Slurm, and preflight", async () => {
   const sshHosts: Array<Record<string, unknown>> = [
     { host: "hpc3", hostname: "hpc3login", user: "alice", saved: false },
